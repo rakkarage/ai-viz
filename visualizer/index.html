@@ -86,6 +86,7 @@
     <button id="playBtn" disabled>Play</button>
     <label class="filebtn" for="fileInput">Load audio</label>
     <input id="fileInput" type="file" accept="audio/*">
+    <button id="aiBtn" disabled>Analyze with AI</button>
     <span id="time">0:00 / 0:00</span>
   </div>
   <input id="scrub" type="range" min="0" max="0" value="0" step="0.01">
@@ -387,6 +388,7 @@ async function loadDemo(){
     // show first frame immediately
     if (timeline.frames && timeline.frames.length) onFrame(timeline.frames[0]);
     setStatus('demo ready');
+    aiBtn.disabled = false; // allow in-browser AI re-analysis of the demo
     // autoplay on click gesture
     await playAudio();
   }catch(err){
@@ -444,9 +446,14 @@ scrub.addEventListener('input', ()=>{
 });
 
 // ---------- user audio file (no AI timeline, basic reactivity) ----------
+let loadedFile = null;
 fileInput.addEventListener('change', async (e)=>{
   const file = e.target.files && e.target.files[0];
   if(!file) return;
+  loadedFile = file;
+  filePcm24k = null;
+  aiTimeline = null;
+  aiAnalyzing = false;
   // stop SSE-driven live mode for local file playback
   if(sse){ try{sse.close();}catch(_){} sse = null; }
   resetVisualState();
@@ -457,9 +464,9 @@ fileInput.addEventListener('change', async (e)=>{
   audio.load();
   playBtn.disabled = false;
   demoBtn.disabled = false;
+  aiBtn.disabled = false;
   setStatus('audio loaded');
-  setModeNote('Playing your audio file with basic audio-reactive visuals (no AI timeline). ' +
-    'For full AI analysis (chords/key/beats), run the Python server: python3 engine/server.py --audio yourfile.mp3');
+  setModeNote('Playing your audio file with basic audio-reactive visuals. Click "Analyze with AI" to run MuSTream in your browser (downloads ~112 MB of models once).');
   try{ await playAudio(); }catch(_){}
 });
 
@@ -509,6 +516,540 @@ function analyserTick(){
     arousal: Math.min(1, rms*2.2), valence: 0.5,
   });
 }
+
+// ---------- In-browser AI analysis (MuSTream via ONNX Runtime Web) ----------
+const aiBtn = document.getElementById('aiBtn');
+let aiWorker = null;
+let aiReady = false;
+let aiBusy = false;
+let aiAnalyzing = false;
+let aiAbort = null;
+let fileAudioBuffer = null;     // decoded AudioBuffer (original sr)
+let filePcm24k = null;          // Float32Array mono 24kHz
+let aiTimeline = null;          // built during analysis
+let aiFrameIdx = 0;
+
+const AI_SR = 24000;
+const AI_CHUNK = 4800; // 0.2s
+const DSP_N_FFT = 1024;
+const DSP_HOP = 400;
+
+function hannWindow(n){
+  const w = new Float64Array(n);
+  for(let i=0;i<n;i++) w[i] = 0.5 * (1 - Math.cos(2*Math.PI*i/(n-1)));
+  return w;
+}
+const DSP_WIN = hannWindow(DSP_N_FFT);
+
+function makeChromaMap(){
+  // 513 bins for rfft(1024)
+  const bins = DSP_N_FFT/2 + 1;
+  const map = Array.from({length:12}, ()=>new Float64Array(bins));
+  for(let i=0;i<bins;i++){
+    const f = i * AI_SR / DSP_N_FFT;
+    if (f < 55) continue;
+    const midi = 69 + 12 * Math.log2(Math.max(f,1e-6)/440);
+    const pc = ((Math.round(midi) % 12) + 12) % 12;
+    map[pc][i] += 1.0;
+    map[(pc+11)%12][i] += 0.25;
+    map[(pc+1)%12][i] += 0.25;
+  }
+  return map;
+}
+const CHROMA_MAP = makeChromaMap();
+
+// simple mel filterbank + DCT for MFCC (matches dsp.py)
+function melFilterbank(nMels=26, nfft=DSP_N_FFT, sr=AI_SR, fmin=30, fmax=11000){
+  const hz2mel = f => 2595*Math.log10(1+f/700);
+  const mel2hz = m => 700*(10**(m/2595)-1);
+  const mels = [];
+  for(let i=0;i<nMels+2;i++) mels.push(hz2mel(fmin) + (hz2mel(fmax)-hz2mel(fmin))*i/(nMels+1));
+  const freqs = mels.map(mel2hz);
+  const bins = freqs.map(f => Math.floor((nfft+1)*f/sr));
+  const fb = Array.from({length:nMels}, ()=>new Float64Array(nfft/2+1));
+  for(let m=0;m<nMels;m++){
+    let l=bins[m], c=bins[m+1], r=bins[m+2];
+    if(c===l) c=l+1; if(r===c) r=c+1;
+    if(r>=fb[m].length) r=fb[m].length-1;
+    if(c>=r) continue;
+    for(let k=l;k<c;k++) fb[m][k] = (k-l)/(c-l);
+    for(let k=c;k<r;k++) fb[m][k] = 1 - (k-c)/(r-c);
+  }
+  return fb;
+}
+const MEL_FB = melFilterbank();
+const N_MFCC = 13;
+const DCT = (function(){
+  const m = Array.from({length:N_MFCC}, ()=>new Float64Array(MEL_FB.length));
+  for(let k=0;k<N_MFCC;k++) for(let n=0;n<MEL_FB.length;n++) m[k][n] = Math.cos(Math.PI*k*(n+0.5)/MEL_FB.length);
+  return m;
+})();
+
+function fftReal(signal){
+  // simple DFT/FFT for 1024-point real input. 1024 is small; use radix-2 FFT.
+  const N = signal.length;
+  // bit-reverse
+  const rev = new Uint16Array(N);
+  for(let i=0;i<N;i++){
+    let x=i,y=0;
+    for(let b=1;b<N;b<<=1){ y=(y<<1)|((x&1)); x>>=1; }
+    rev[i]=y;
+  }
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
+  for(let i=0;i<N;i++) re[i]=signal[rev[i]];
+  for(let len=2; len<=N; len<<=1){
+    const ang = -2*Math.PI/len;
+    const wRe = Math.cos(ang), wIm = Math.sin(ang);
+    for(let i=0;i<N;i+=len){
+      let uRe=1, uIm=0;
+      for(let j=0;j<len/2;j++){
+        const a=i+j, b=a+len/2;
+        const vRe=re[b]*uRe - im[b]*uIm;
+        const vIm=re[b]*uIm + im[b]*uRe;
+        re[b]=re[a]-vRe; im[b]=im[a]-vIm;
+        re[a]+=vRe; im[a]+=vIm;
+        const nuRe=uRe*wRe - uIm*wIm;
+        const nuIm=uRe*wIm + uIm*wRe;
+        uRe=nuRe; uIm=nuIm;
+      }
+    }
+  }
+  // return magnitudes for 0..N/2
+  const mags = new Float64Array(N/2+1);
+  for(let i=0;i<=N/2;i++) mags[i]=Math.sqrt(re[i]*re[i]+im[i]*im[i]);
+  return mags;
+}
+
+class JsDSP {
+  constructor(){
+    this.buf = new Float64Array(DSP_N_FFT);
+    this.prevMag = null;
+    this.frameIndex = 0;
+  }
+  push(samples){
+    // samples: Float32Array/Array of 24kHz mono
+    const out = [];
+    let i=0;
+    while(i < samples.length){
+      const take = Math.min(DSP_HOP, samples.length - i);
+      // shift left by take, append
+      this.buf.copyWithin(0, take);
+      for(let j=0;j<take;j++) this.buf[DSP_N_FFT - take + j] = samples[i+j];
+      i += take;
+      if(take === DSP_HOP) out.push(this._frame());
+    }
+    return out;
+  }
+  _frame(){
+    const N = DSP_N_FFT;
+    const windowed = new Float64Array(N);
+    let sq=0;
+    for(let i=0;i<N;i++){ windowed[i]=this.buf[i]*DSP_WIN[i]; sq += this.buf[i]*this.buf[i]; }
+    const rms = Math.sqrt(sq/N);
+    const spec = fftReal(windowed);
+    const power = new Float64Array(spec.length);
+    let total=0, specSum=0, wsum=0;
+    for(let i=0;i<spec.length;i++){ power[i]=spec[i]*spec[i]; total+=power[i]; specSum+=spec[i]; wsum+=spec[i]*(i*AI_SR/N); }
+    let centroid=0, spread=0, flatness=0, rolloff=0;
+    if(total > 1e-12){
+      centroid = wsum / specSum;
+      let vs=0; for(let i=0;i<spec.length;i++){ const d=i*AI_SR/N-centroid; vs += spec[i]*d*d; }
+      spread = Math.sqrt(vs/specSum);
+      let logSum=0; for(let i=0;i<power.length;i++) logSum += Math.log(power[i]+1e-12);
+      flatness = Math.exp(logSum/power.length) / ((total/power.length)+1e-12);
+      let cum=0, target=0.85*specSum; for(let i=0;i<spec.length;i++){ cum+=spec[i]; if(cum>=target){ rolloff=i*AI_SR/N; break; } }
+    }
+    // flux
+    let flux=0;
+    if(this.prevMag){
+      let s=0; for(let i=0;i<spec.length;i++){ const d=spec[i]-this.prevMag[i]; if(d>0) s+=d; }
+      flux = s/(specSum+1e-9);
+    }
+    this.prevMag = spec;
+    // chroma
+    const chroma = new Array(12).fill(0);
+    for(let p=0;p<12;p++){ let s=0; for(let i=0;i<spec.length;i++) s += CHROMA_MAP[p][i]*spec[i]; chroma[p]=s; }
+    const csum = chroma.reduce((a,b)=>a+b,0);
+    const chromaN = csum>1e-9 ? chroma.map(v=>v/csum) : chroma;
+    // mfcc (not used by viz but cheap enough)
+    const mel = new Float64Array(MEL_FB.length);
+    for(let m=0;m<MEL_FB.length;m++){ let s=0; for(let i=0;i<power.length;i++) s+=MEL_FB[m][i]*power[i]; mel[m]=Math.log(s+1e-10); }
+    const mfcc = [];
+    for(let k=0;k<N_MFCC;k++){ let s=0; for(let n=0;n<mel.length;n++) s+=DCT[k][n]*mel[n]; mfcc.push(s); }
+
+    const t = this.frameIndex / (AI_SR/DSP_HOP);
+    this.frameIndex++;
+    return { t, rms, db: 20*Math.log10(rms+1e-9), centroid, spread, flatness, rolloff, flux, chroma: chromaN, mfcc };
+  }
+}
+
+class JsAnalyzer {
+  constructor(){
+    this.dsp = new JsDSP();
+    this.resetAI();
+  }
+  resetAI(){
+    this.t = 0;
+    this.ai = {chord:null, chord_conf:0, key:null, key_conf:0, beat:0, downbeat:0};
+    this.beatHist = [];
+    this.downHist = [];
+    this.beatIdx = 0;
+    this.prevBeat = 0;
+    this.prevDown = 0;
+    this.beatPulse = 0;
+    this.downPulse = 0;
+    this.beatCount = 0;
+    this.downbeatCount = 0;
+    this.pendingEvents = [];
+    this.chordSmooth = null;
+    this.keyVotes = {};
+    this.bpm = null;
+    this.chromaSmooth = new Array(12).fill(0);
+    this.rmsLong = 0;
+  }
+  consumeAI(res){
+    if(!res) return;
+    if(res.chord){
+      if(!this.chordSmooth || res.chord !== this.chordSmooth[0]) this.chordSmooth = [res.chord, res.chord_conf];
+      else this.chordSmooth = [this.chordSmooth[0], this.chordSmooth[1]*0.75 + res.chord_conf*0.25];
+      this.ai.chord = this.chordSmooth[0];
+      this.ai.chord_conf = this.chordSmooth[1];
+    }
+    if(res.key){
+      this.keyVotes[res.key] = (this.keyVotes[res.key]||0) + (res.key_conf||0);
+      const keys = Object.keys(this.keyVotes);
+      if(keys.length > 4){
+        keys.sort((a,b)=>this.keyVotes[a]-this.keyVotes[b]);
+        while(keys.length > 2){ delete this.keyVotes[keys.shift()]; }
+      }
+      let bestK=null, bestV=-1; for(const k in this.keyVotes){ if(this.keyVotes[k]>bestV){bestV=this.keyVotes[k]; bestK=k;} }
+      this.ai.key = bestK; this.ai.key_conf = Math.min(1, bestV);
+    }
+    const bp = res.beat_probs;
+    if(bp && bp.length){
+      const beatCol = bp.map(x=>x[0]);
+      const downCol = bp.map(x=>x[1]);
+      const hist = this.beatHist.slice(-75*4);
+      const p98 = hist.length>60 ? percentile(hist,98) : 0.9;
+      const thrB = Math.max(0.22, 0.55*p98);
+      const dh = this.downHist.slice(-75*4);
+      const p98d = dh.length>60 ? percentile(dh,98) : 0.9;
+      const thrD = Math.max(0.18, 0.55*p98d);
+      for(let k=0;k<beatCol.length;k++){
+        const b=beatCol[k], d=downCol[k];
+        const tAudio = (this.beatIdx + k) / 75.0 - 0.2;
+        if(b > thrB && this.prevBeat <= thrB){ this.beatCount++; this.pendingEvents.push({type:'beat', t:tAudio}); }
+        if(d > thrD && this.prevDown <= thrD){ this.downbeatCount++; this.pendingEvents.push({type:'downbeat', t:tAudio}); }
+        this.prevBeat=b; this.prevDown=d;
+      }
+      this.beatIdx += beatCol.length;
+      this.beatHist = this.beatHist.concat(beatCol).slice(-75*20);
+      this.downHist = this.downHist.concat(downCol).slice(-75*20);
+      this.ai.beat = beatCol[beatCol.length-1];
+      this.ai.downbeat = downCol[downCol.length-1];
+    }
+    this._tempo();
+  }
+  _tempo(){
+    if(this.beatHist.length < 75*4) return this.bpm;
+    const x = this.beatHist.slice(-75*12);
+    const mean = x.reduce((a,b)=>a+b,0)/x.length;
+    const y = x.map(v=>v-mean);
+    // autocorrelation
+    const n=y.length;
+    const ac0 = y.reduce((a,v)=>a+v*v,0);
+    if(ac0 <= 0) return this.bpm;
+    const lo = Math.floor(75*60/200), hi = Math.floor(75*60/60);
+    let bestLag=lo, bestV=-Infinity;
+    for(let lag=lo; lag<hi && lag<n; lag++){
+      let s=0; for(let i=0;i<n-lag;i++) s+=y[i]*y[i+lag];
+      const v=s/ac0;
+      if(v>bestV){bestV=v; bestLag=lag;}
+    }
+    const bpm = 60*75/bestLag;
+    this.bpm = this.bpm ? this.bpm*0.8 + bpm*0.2 : bpm;
+    return this.bpm;
+  }
+  pushAudio(samples){
+    const frames = [];
+    const dspFrames = this.dsp.push(samples);
+    for(const fr of dspFrames){
+      this.t += 1/60;
+      this.beatPulse *= 0.86;
+      this.downPulse *= 0.88;
+      for(let i=0;i<12;i++) this.chromaSmooth[i] = 0.7*this.chromaSmooth[i] + 0.3*(fr.chroma[i]||0);
+      this._tempo();
+      const evs = this.pendingEvents.filter(e => this.t - 1/60 <= e.t && e.t < this.t);
+      this.pendingEvents = this.pendingEvents.filter(e => e.t >= this.t);
+      for(const e of evs){ if(e.type==='beat') this.beatPulse=1.0; else { this.downPulse=1.0; this.beatPulse=1.0; } }
+      this.rmsLong = this.rmsLong*0.995 + fr.rms*0.005;
+      const chord = this.ai.chord || 'N';
+      const quality = chord.endsWith(':maj') ? 'maj' : (chord.endsWith(':min') ? 'min' : 'x');
+      const arousal = clamp(fr.flux*9.0 + this.ai.beat*0.35, 0, 1);
+      const valence = clamp(0.5 + (quality==='maj'?0.45:quality==='min'?-0.45:0) + 0.25*(fr.centroid/4000), 0, 1);
+      frames.push({
+        t: round4(this.t),
+        rms: round5(fr.rms),
+        centroid: round1(fr.centroid),
+        flatness: round5(fr.flatness),
+        flux: round5(fr.flux),
+        chroma: this.chromaSmooth.map(v=>round4(v)),
+        chord, chord_conf: round3(this.ai.chord_conf||0),
+        key: this.ai.key,
+        bpm: this.bpm ? round1(this.bpm) : null,
+        beat: round3(this.beatPulse),
+        downbeat: round3(this.downPulse),
+        beat_count: this.beatCount,
+        downbeat_count: this.downbeatCount,
+        arousal: round3(arousal),
+        valence: round3(valence),
+      });
+    }
+    return frames;
+  }
+}
+
+function clamp(x,lo,hi){ return Math.max(lo, Math.min(hi,x)); }
+function round1(x){ return Math.round(x*10)/10; }
+function round3(x){ return Math.round(x*1000)/1000; }
+function round4(x){ return Math.round(x*10000)/10000; }
+function round5(x){ return Math.round(x*100000)/100000; }
+function percentile(arr, p){
+  if(!arr.length) return 0;
+  const s=[...arr].sort((a,b)=>a-b);
+  const i=(p/100)*(s.length-1);
+  const lo=Math.floor(i), hi=Math.ceil(i);
+  return s[lo]+(s[hi]-s[lo])*(i-lo);
+}
+
+async function decodeTo24k(file){
+  setStatus('decoding audio...');
+  const arrayBuf = await file.arrayBuffer();
+  const ac = new (window.AudioContext || window.webkitAudioContext)({sampleRate: AI_SR});
+  let decoded;
+  try {
+    decoded = await ac.decodeAudioData(arrayBuf.slice(0));
+  } finally {
+    ac.close().catch(()=>{});
+  }
+  // mix to mono
+  const len = decoded.length;
+  const mono = new Float32Array(len);
+  for(let ch=0; ch<decoded.numberOfChannels; ch++){
+    const d = decoded.getChannelData(ch);
+    for(let i=0;i<len;i++) mono[i] += d[i] / decoded.numberOfChannels;
+  }
+  // if decoded sample rate != AI_SR (shouldn't happen because we set it), resample
+  if(decoded.sampleRate !== AI_SR){
+    // simple linear resample
+    const ratio = decoded.sampleRate / AI_SR;
+    const outLen = Math.floor(len / ratio);
+    const out = new Float32Array(outLen);
+    for(let i=0;i<outLen;i++){
+      const src = i*ratio; const i0=Math.floor(src); const i1=Math.min(i0+1,len-1); const f=src-i0;
+      out[i]=mono[i0]*(1-f)+mono[i1]*f;
+    }
+    return out;
+  }
+  return mono;
+}
+
+function ensureAIWorker(){
+  if(aiWorker) return aiWorker;
+  aiWorker = new Worker('ai-worker.js');
+  aiWorker.onmessage = (e) => {
+    const msg = e.data;
+    if(msg.type === 'progress'){ setStatus(msg.msg); setModeNote('Loading AI model: ' + msg.msg); }
+    else if(msg.type === 'ready'){ aiReady = true; aiBusy = false; setStatus('AI ready'); setModeNote('AI model loaded. Starting analysis...'); }
+    else if(msg.type === 'result'){ aiBusy = false; handleAIResult(msg); }
+    else if(msg.type === 'error'){ aiBusy = false; setStatus('AI error'); setModeNote('AI error: ' + msg.error); console.error('AI worker error', msg.error, msg.stack); aiAnalyzing=false; aiBtn.disabled=false; }
+    else if(msg.type === 'reset-done'){ aiBusy = false; }
+  };
+  aiWorker.onerror = (e) => { aiBusy=false; aiAnalyzing=false; setStatus('AI worker error'); setModeNote('AI worker error: ' + (e.message||e)); console.error(e); aiBtn.disabled=false; };
+  return aiWorker;
+}
+
+async function startAIAnalysis(){
+  if(!filePcm24k && !loadedFile){
+    // demo mode: fetch the demo audio
+    if(audio && audio.currentSrc && audio.currentSrc.includes('test_track.wav')){
+      try {
+        setStatus('fetching demo audio...');
+        const resp = await fetch('demo/test_track.wav');
+        if(!resp.ok) throw new Error('fetch failed ' + resp.status);
+        const blob = await resp.blob();
+        loadedFile = new File([blob], 'test_track.wav', {type:'audio/wav'});
+      } catch(err) {
+        setModeNote('Load an audio file first, then click "Analyze with AI".');
+        return;
+      }
+    } else {
+      setModeNote('Load an audio file first, then click "Analyze with AI".');
+      return;
+    }
+  }
+  if(!filePcm24k && loadedFile){
+    try {
+      filePcm24k = await decodeTo24k(loadedFile);
+      setStatus('audio decoded');
+    } catch(err) {
+      console.error(err);
+      setStatus('decode failed');
+      setModeNote('Could not decode audio: ' + err.message);
+      return;
+    }
+  }
+  if(aiAnalyzing) return;
+  aiAnalyzing = true;
+  aiBtn.disabled = true;
+  setStatus('starting AI...');
+  resetVisualState();
+  timeline = null;
+  aiTimeline = {meta:{source:'browser-ai', duration_s: filePcm24k.length/AI_SR, fps:60, sr:AI_SR, frames:0, ai:true}, chords:[], frames:[]};
+  frameIdx = 0;
+  aiFrameIdx = 0;
+
+  // switch to timeline playback mode driven by our built timeline
+  mode = 'file-timeline';
+  playBtn.disabled = false;
+
+  // start playback of the audio file (already loaded in <audio>)
+  try { await playAudio(); } catch(_){}
+
+  const worker = ensureAIWorker();
+  if(!aiReady){
+    aiBusy = true;
+    // model base: try local models/ first (when served from repo), else HF
+    const modelBase = new URLSearchParams(location.search).get('models')
+      || 'https://huggingface.co/yamaha-research/MuSTream/resolve/main/onnx';
+    const ortBase = new URLSearchParams(location.search).get('ort')
+      || 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/';
+    worker.postMessage({type:'init', modelBase, ortBase});
+    // wait for ready
+    await new Promise((resolve, reject) => {
+      const t = setInterval(()=>{
+        if(aiReady){ clearInterval(t); resolve(); }
+        if(!aiAnalyzing){ clearInterval(t); reject(new Error('aborted')); }
+      }, 100);
+    }).catch(()=>{});
+    if(!aiReady) return;
+  } else {
+    // reset worker state for new file
+    aiBusy = true;
+    worker.postMessage({type:'reset'});
+    await new Promise(r=>setTimeout(r, 50));
+    aiBusy = false;
+  }
+
+  // feed chunks progressively
+  const analyzer = new JsAnalyzer();
+  let chunkIndex = 0;
+  const totalChunks = Math.floor(filePcm24k.length / AI_CHUNK);
+
+  const feedNext = async () => {
+    if(!aiAnalyzing) return;
+    if(chunkIndex >= totalChunks){
+      // finish
+      timeline = aiTimeline;
+      setStatus('AI analysis done');
+      setModeNote('In-browser AI analysis complete (' + aiTimeline.frames.length + ' frames). Audio keeps playing.');
+      aiAnalyzing = false;
+      aiBtn.disabled = false;
+      return;
+    }
+    // keep analysis a bit ahead of playback but don't run away
+    const aheadS = (chunkIndex * AI_CHUNK / AI_SR) - (audio.currentTime || 0);
+    if(aheadS > 2.0){
+      setTimeout(feedNext, 100);
+      return;
+    }
+
+    const start = chunkIndex * AI_CHUNK;
+    const chunk = filePcm24k.slice(start, start + AI_CHUNK);
+    // compute DSP frames for this chunk locally
+    const dspFrames = analyzer.pushAudio(chunk);
+
+    // send to worker for AI
+    aiBusy = true;
+    const tChunk = start / AI_SR;
+    const onResult = (e) => {
+      const msg = e.data;
+      if(msg.type !== 'result' || msg.t !== tChunk) return;
+      aiWorker.removeEventListener('message', onResult);
+      aiBusy = false;
+      analyzer.consumeAI(msg.result);
+      // We need to re-emit frames with AI info. Simpler: rebuild frames for this chunk by
+      // re-pushing through a fresh DSP? No. Easier: attach AI state to the frames we just got.
+      // Since we already pushed to analyzer (which used current AI state), the frames got the
+      // previous AI state. For a first pass this is acceptable; for better sync we do two-pass.
+      // Simpler fix: push DSP first, then consume AI, then tag frames.
+    };
+    // Simpler: use a promise around the worker
+  };
+
+  // Simpler sequential loop
+  for(chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++){
+    if(!aiAnalyzing) break;
+    const aheadS = (chunkIndex * AI_CHUNK / AI_SR) - (audio.currentTime || 0);
+    if(aheadS > 1.5){
+      await new Promise(r=>setTimeout(r, 120));
+      chunkIndex--; continue;
+    }
+    const start = chunkIndex * AI_CHUNK;
+    const chunk = filePcm24k.slice(start, start + AI_CHUNK);
+
+    // Run AI first so DSP frames in this chunk get the latest AI state
+    aiBusy = true;
+    const tChunk = start / AI_SR;
+    const result = await new Promise((resolve) => {
+      const handler = (e) => {
+        const msg = e.data;
+        if(msg.type === 'result' && msg.t === tChunk){ aiWorker.removeEventListener('message', handler); resolve(msg); }
+        else if(msg.type === 'error'){ aiWorker.removeEventListener('message', handler); resolve({error: msg.error}); }
+      };
+      aiWorker.addEventListener('message', handler);
+      aiWorker.postMessage({type:'push', audio: chunk, t: tChunk});
+    });
+    aiBusy = false;
+    if(result && result.error){ setStatus('AI error'); setModeNote('AI error: ' + result.error); aiAnalyzing=false; aiBtn.disabled=false; return; }
+    if(result && result.result) analyzer.consumeAI(result.result);
+
+    // Now produce DSP frames for this chunk with updated AI state
+    const frames = analyzer.pushAudio(chunk);
+    for(const f of frames){
+      aiTimeline.frames.push(f);
+      if(f.chord !== (aiTimeline._lastChord||null)){
+        aiTimeline._lastChord = f.chord;
+        aiTimeline.chords.push({t:f.t, chord:f.chord, conf:f.chord_conf});
+      }
+    }
+    // make timeline available progressively
+    timeline = aiTimeline;
+
+    // update status occasionally
+    if(chunkIndex % 10 === 0){
+      const pct = Math.round((chunkIndex/totalChunks)*100);
+      setStatus('AI ' + pct + '%');
+      setModeNote('In-browser AI analysis: ' + pct + '% (' + chunkIndex + '/' + totalChunks + ' chunks)' + (result&&result.ms ? ' · last chunk ' + Math.round(result.ms) + ' ms' : ''));
+    }
+  }
+
+  if(aiAnalyzing){
+    timeline = aiTimeline;
+    aiTimeline.meta.frames = aiTimeline.frames.length;
+    setStatus('AI analysis done');
+    setModeNote('In-browser AI analysis complete (' + aiTimeline.frames.length + ' frames, ' + aiTimeline.chords.length + ' chord changes).');
+    aiAnalyzing = false;
+    aiBtn.disabled = false;
+  }
+}
+
+function handleAIResult(msg){
+  // not used in the sequential loop, but kept for safety
+}
+
+aiBtn.addEventListener('click', () => { startAIAnalysis().catch(err => { console.error(err); setStatus('AI error'); setModeNote('AI error: ' + err.message); aiAnalyzing=false; aiBtn.disabled=false; }); });
 // ---------- SSE live mode (Python server) ----------
 function trySSE(){
   try{

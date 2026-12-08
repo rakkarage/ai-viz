@@ -17,6 +17,7 @@ same MuSTream analysis, exported ahead of time) — no Python, no models, no bac
 - Open `docs/index.html` via GitHub Pages (or any static file host).
 - Click **Play demo** to hear the audio and watch the AI-driven visualisation in sync.
 - Use **Load audio** to play your own file with basic audio-reactive visuals.
+- Click **Analyze with AI** (after loading a file, or on the demo) to run the MuSTream model **in your browser** (ONNX Runtime Web). It downloads the ~112 MB ONNX models from Hugging Face on first use and then analyzes the audio live, driving the visualizer with real chord/key/beat predictions.
 
 To deploy on GitHub Pages: in the repo settings, set Pages source to **GitHub Actions**
 (the included workflow deploys `docs/`), or serve `docs/` from the `main` branch.
