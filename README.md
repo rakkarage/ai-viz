@@ -56,17 +56,17 @@ chord / key / beat probes, about 120 MB).
 
 ## What you see
 
-* **AI IS LISTENING** panel - chord with confidence, key, tempo, beat and bar counters,
+- **AI IS LISTENING** panel - chord with confidence, key, tempo, beat and bar counters,
   valence-arousal proxies, a 12-band pitch-class meter and a chord-history ribbon.
-* **The image** - 12 rays, one per pitch class, whose length is that note class energy; a
+- **The image** - 12 rays, one per pitch class, whose length is that note class energy; a
   flow-field nebula whose turbulence follows spectral flux; beat shockwaves; a downbeat
   bloom. The palette rotates with the chord.
-* **WHAT DRIVES THE IMAGE** - the live mapping from perception to pixels.
+- **WHAT DRIVES THE IMAGE** - the live mapping from perception to pixels.
 
 ## Endpoints
 
 | URL | Purpose |
-|---|---|
+| --- | --- |
 | `/` | the renderer |
 | `/stream` | Server-Sent Events: one JSON control frame per 1/60 s |
 | `/api/state` | current perception + recent chord timeline |
