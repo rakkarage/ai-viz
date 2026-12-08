@@ -1,0 +1,78 @@
+{
+  "graph": "beat_probe",
+  "external_data": false,
+  "decoder": "none",
+  "n_backbone_layers": 13,
+  "batch_size": 1,
+  "dynamic_batch": false,
+  "opset": 17,
+  "source_checkpoint": "streaming_26M_r0/best.pt",
+  "epoch": 27,
+  "model_type": "LSTM",
+  "n_channels": 2,
+  "channels": [
+    "beat",
+    "downbeat"
+  ],
+  "activation": "logit",
+  "emb_dim": 432,
+  "mert_layer": "average",
+  "pool_factor": 1,
+  "sample_rate": 24000,
+  "hop_size": 320,
+  "lstm_hidden_dim": 256,
+  "lstm_num_layers": 2,
+  "backbone": "small_streaming",
+  "mert_align_checkpoint": "streaming_26M_r0.ckpt",
+  "emission_block": 15,
+  "postproc_type": "dbn_blocksync",
+  "n_params": 1233410,
+  "label_rate": 75.0,
+  "mode": "streaming",
+  "chunk_frames": 15,
+  "label_frames": 15,
+  "features_input": {
+    "name": "features",
+    "shape": [
+      1,
+      13,
+      15,
+      432
+    ],
+    "dtype": "float32"
+  },
+  "logits_output": {
+    "name": "logits",
+    "shape": [
+      1,
+      15,
+      2
+    ],
+    "channels": [
+      "beat",
+      "downbeat"
+    ]
+  },
+  "state": [
+    {
+      "name": "h0",
+      "output": "h_out",
+      "shape": [
+        2,
+        1,
+        256
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "c0",
+      "output": "c_out",
+      "shape": [
+        2,
+        1,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ]
+}

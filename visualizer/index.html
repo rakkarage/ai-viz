@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Music Visualizer</title>
+<style>
+  :root{ --accent:#7ad7ff; --panel:rgba(8,12,20,.55); --stroke:rgba(255,255,255,.12);
+         --text:#e8f1fb; --dim:#8fa3b8; }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#04060c;color:var(--text);
+    font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden}
+  canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .panel{position:fixed;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+    background:var(--panel);border:1px solid var(--stroke);border-radius:14px;
+    box-shadow:0 10px 40px rgba(0,0,0,.45)}
+  #hud{left:18px;top:18px;padding:14px 16px;width:286px}
+  #hud h1{font-size:10px;letter-spacing:.22em;margin:0 0 10px;color:var(--dim);font-weight:600}
+  .row{display:flex;justify-content:space-between;align-items:baseline;gap:10px;
+    padding:3px 0;border-bottom:1px dashed rgba(255,255,255,.06)}
+  .row:last-of-type{border-bottom:0}
+  .k{color:var(--dim);font-size:11px;letter-spacing:.08em}
+  .v{font-size:15px;font-weight:600;color:var(--text)}
+  #chord{font-size:27px;line-height:1.1;margin:2px 0 8px;letter-spacing:.01em}
+  #confidence{height:3px;border-radius:2px;background:rgba(255,255,255,.12);overflow:hidden;margin:6px 0 10px}
+  #confidence i{display:block;height:100%;background:var(--accent);width:0%;transition:width .18s ease}
+  #chroma{display:block;width:100%;height:54px;margin-top:10px}
+  #ribbon{display:flex;gap:3px;margin-top:8px;height:20px}
+  #ribbon span{flex:1;border-radius:3px;background:rgba(255,255,255,.10);
+    font-size:8px;color:#dceaf7;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  #status{position:fixed;right:18px;bottom:18px;padding:9px 13px;color:var(--dim);font-size:11px}
+  #status b{color:var(--accent);font-weight:600}
+  #legend{position:fixed;right:18px;top:18px;padding:11px 14px;width:214px;color:var(--dim);font-size:11px}
+  #legend div{display:flex;justify-content:space-between;padding:2px 0}
+  #legend b{color:#cfe2f2;font-weight:500}
+  #legend h2{font-size:10px;letter-spacing:.22em;margin:0 0 8px;color:#6f8196;font-weight:600}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="panel" id="hud">
+  <h1>AI IS LISTENING</h1>
+  <div id="chord">-</div>
+  <div id="confidence"><i></i></div>
+  <div class="row"><span class="k">KEY</span><span class="v" id="key">-</span></div>
+  <div class="row"><span class="k">TEMPO</span><span class="v" id="bpm">-</span></div>
+  <div class="row"><span class="k">BEATS</span><span class="v" id="beats">0</span></div>
+  <div class="row"><span class="k">BARS</span><span class="v" id="bars">0</span></div>
+  <div class="row"><span class="k">MOOD v/a</span><span class="v" id="mood">-</span></div>
+  <canvas id="chroma" width="520" height="108"></canvas>
+  <div id="ribbon"></div>
+</div>
+
+<div class="panel" id="legend">
+  <h2>WHAT DRIVES THE IMAGE</h2>
+  <div><span>chord</span><b>palette</b></div>
+  <div><span>key</span><b>colour temp</b></div>
+  <div><span>beat / downbeat</span><b>pulse / bloom</b></div>
+  <div><span>chroma</span><b>radial spokes</b></div>
+  <div><span>centroid</span><b>brightness</b></div>
+  <div><span>flux</span><b>turbulence</b></div>
+  <div><span>valence</span><b>symmetry</b></div>
+  <div><span>arousal</span><b>chaos</b></div>
+</div>
+
+<div class="panel" id="status">status <b id="stat">connecting...</b></div>
+
+<script>
+const VS = `#version 300 es
+precision highp float;
+out vec4 frag;
+uniform vec2  uRes;
+uniform float uTime;
+uniform float uBeat, uDown, uEnergy, uCent, uFlat, uFlux, uValence, uArousal, uBPM;
+uniform vec3  uChord;
+uniform float uChroma[12];
+
+float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float noise(vec2 p){
+  vec2 i=floor(p), f=fract(p);
+  vec2 u=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),
+             mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);
+}
+float fbm(vec2 p){
+  float v=0.0, a=0.5;
+  for(int i=0;i<5;i++){ v+=a*noise(p); p*=2.03; a*=0.5; }
+  return v;
+}
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.0-uRes)/uRes.y;
+  float r=length(uv);
+  float ang=atan(uv.y,uv.x);
+
+  // ---- 12 rays, one per pitch class, length from chroma energy -------
+  float sector=6.2831853/12.0;
+  float idx=mod(floor((ang+1.5707963+sector*0.5)/sector),12.0);
+  float cval=uChroma[int(idx)];
+  float cmax=0.02;
+  for(int i=0;i<12;i++) cmax=max(cmax,uChroma[i]);
+  float cn=clamp(cval/cmax,0.0,1.0);
+  float rayLen=0.32+0.92*cn;
+  float dAng=abs(mod(ang+1.5707963+sector*0.5,sector)-sector*0.5);
+  float ray=smoothstep(0.040,0.0,dAng);
+  float rayBand=smoothstep(0.10,0.45,r)*(1.0-smoothstep(rayLen-0.10,rayLen,r));
+  vec3 col=vec3(0.0);
+
+  // ---- domain-warped ridged noise -------------------------------------
+  float turb=0.30+uFlux*4.5+uArousal*0.40;
+  float t=uTime*0.07;
+  vec2 w=vec2(fbm(uv*1.5+vec2(t,0.0)),fbm(uv*1.5+vec2(5.2,1.3-t)));
+  vec2 p=uv+(w-0.5)*turb;
+  float mirror=mix(0.40,1.0,uValence);
+  float n=fbm(p*2.2+vec2(uTime*0.04,-uTime*0.03));
+  float nm=fbm(vec2(p.x,-p.y)*2.2+vec2(uTime*0.04,-uTime*0.03));
+  float m=mix(nm,n,mirror);
+  float ridge=pow(1.0-abs(2.0*m-1.0),2.4);
+
+  float body=smoothstep(1.25,0.05,r);
+  vec3 neb=uChord*(0.25+0.90*m)*body*0.55;
+  neb+=mix(uChord,vec3(1.0),0.45)*ridge*body*(0.30+0.85*uEnergy);
+  col+=neb;
+
+  // ---- rays -------------------------------------------------------------
+  vec3 rayCol=mix(uChord,vec3(1.0),0.30+0.35*cn);
+  col+=rayCol*ray*rayBand*(0.35+1.60*cn);
+  col+=rayCol*ray*exp(-pow((r-rayLen)*14.0,2.0))*cn*1.30;
+
+  // ---- beat ring --------------------------------------------------------
+  float ring=exp(-pow((r-(1.05-uBeat*0.85))*11.0,2.0))*uBeat;
+  col+=mix(uChord,vec3(1.0),0.50)*ring*1.60;
+
+  // ---- downbeat shockwave + core flash ---------------------------------
+  float sw=exp(-pow((r-(1.20-uDown*1.10))*7.0,2.0))*uDown;
+  col+=vec3(1.0)*sw*0.45;
+  col+=uChord*exp(-r*r*7.0)*uDown*0.80;
+
+  // ---- hot core ----------------------------------------------------------
+  col+=mix(uChord,vec3(1.0),0.55)*exp(-r*r*11.0)*(0.22+0.60*uEnergy);
+
+  float g=hash(gl_FragCoord.xy+fract(uTime)*137.0);
+  col+=(g-0.5)*uFlat*1.40;
+  col*=1.0-0.50*smoothstep(0.70,1.70,r);
+  col=pow(max(col,0.0),vec3(0.90));
+  frag=vec4(col,1.0);
+}`;
+
+function compile(gl, type, src){
+  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const S = {
+  target:{beat:0,down:0,energy:0,cent:0.5,flat:0,flux:0,valence:0.5,arousal:0.5},
+  cur:{beat:0,down:0,energy:0,cent:0.5,flat:0,flux:0,valence:0.5,arousal:0.5},
+  chord:[0.45,0.7,1.0], chordT:[0.45,0.7,1.0],
+  chroma:new Float32Array(12), chromaT:new Float32Array(12),
+  chordName:'-', key:'-', conf:0, beats:0, bars:0, bpm:null, history:[]
+};
+const PITCH=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const ROOT_HUE={'C':0.02,'C#':0.09,'D':0.12,'D#':0.19,'E':0.11,'F':0.55,'F#':0.62,
+                'G':0.33,'G#':0.40,'A':0.08,'A#':0.95,'B':0.06};
+function hueToRgb(h){
+  const f=(n)=>{ const k=(n+h*6)%6; return Math.max(0,Math.min(1,Math.min(k,4-k))); };
+  return [f(5),f(3),f(1)];
+}
+function chordToHue(chord){
+  if(!chord || chord==='?') return 0.55;
+  const root=chord.split(':')[0];
+  const base=ROOT_HUE[root]!==undefined?ROOT_HUE[root]:0.55;
+  const minor=chord.endsWith(':min');
+  return (base+(minor?0.5:0.0)+0.02)%1;
+}
+
+const canvas=document.getElementById('gl');
+const gl=canvas.getContext('webgl2',{antialias:false,alpha:false});
+let prog, uni={};
+function initGL(){
+  if(!gl){ document.getElementById('stat').textContent='WebGL2 unavailable'; return; }
+  prog=gl.createProgram();
+  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, `#version 300 es
+    void main(){
+      vec2 p = vec2((gl_VertexID<<1)&2, gl_VertexID&2);
+      gl_Position = vec4(p*2.0-1.0, 0.0, 1.0);
+    }`));
+  gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, VS));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+  ['uRes','uTime','uBeat','uDown','uEnergy','uCent','uFlat','uFlux','uValence','uArousal','uBPM','uChord','uChroma']
+    .forEach(n=>uni[n]=gl.getUniformLocation(prog,n));
+  gl.uniform1iv(uni.uChroma, new Int32Array(12));
+}
+initGL();
+function resize(){
+  const d=Math.min(devicePixelRatio||1,2);
+  canvas.width=innerWidth*d; canvas.height=innerHeight*d;
+  if(gl) gl.viewport(0,0,canvas.width,canvas.height);
+}
+addEventListener('resize',resize); resize();
+const chromaCv=document.getElementById('chroma');
+const cx=chromaCv.getContext('2d');
+function drawChroma(){
+  const w=chromaCv.width,h=chromaCv.height,n=12,gap=4;
+  const bw=(w-gap*(n-1))/n;
+  cx.clearRect(0,0,w,h);
+  const accent='rgb('+S.chord.map(v=>Math.round(v*255)).join(',')+')';
+  const cmax=Math.max(0.02,...Array.from(S.chroma));
+  for(let i=0;i<n;i++){
+    const v=Math.min(1,(S.chroma[i]/cmax)*1.15);
+    const bh=Math.max(2,v*(h-18));
+    cx.fillStyle='rgba(255,255,255,.07)'; cx.fillRect(i*(bw+gap),0,bw,h);
+    cx.fillStyle=accent; cx.globalAlpha=0.35+0.65*v;
+    cx.fillRect(i*(bw+gap),h-bh,bw,bh); cx.globalAlpha=1;
+    cx.fillStyle='rgba(255,255,255,.35)'; cx.font='13px ui-monospace,monospace';
+    cx.textAlign='center'; cx.fillText(PITCH[i], i*(bw+gap)+bw/2, h-3);
+  }
+}
+function drawRibbon(){
+  const rb=document.getElementById('ribbon');
+  const recent=S.history.slice(-10);
+  rb.innerHTML=recent.map(c=>{
+    const root=c.split(':')[0];
+    const col='hsl('+Math.round(chordToHue(c)*360)+',70%,58%)';
+    return '<span style="background:'+col+'33;color:'+col+'">'+root+'</span>';
+  }).join('');
+}
+function updateHUD(f){
+  S.chordName=f.chord||'-'; S.conf=f.chord_conf||0; S.key=f.key||'-';
+  S.beats=f.beat_count||0; S.bars=f.downbeat_count||0; S.bpm=f.bpm;
+  const el=document.getElementById('chord');
+  el.textContent=S.chordName;
+  el.style.color='rgb('+S.chord.map(v=>Math.round(Math.min(1,v*1.2)*255)).join(',')+')';
+  document.querySelector('#confidence i').style.width=Math.round(S.conf*100)+'%';
+  document.getElementById('key').textContent=S.key;
+  document.getElementById('bpm').textContent=S.bpm?S.bpm.toFixed(1)+' BPM':'-';
+  document.getElementById('beats').textContent=S.beats;
+  document.getElementById('bars').textContent=S.bars;
+  document.getElementById('mood').textContent=(f.valence!==undefined?f.valence.toFixed(2):'-')+' / '+(f.arousal!==undefined?f.arousal.toFixed(2):'-');
+  drawChroma();
+}
+let lastChord=null;
+function onFrame(f){
+  const t=S.target;
+  t.beat=f.beat||0; t.down=f.downbeat||0;
+  t.energy=Math.min(1,(f.rms||0)*3.2);
+  t.cent=Math.min(1,(f.centroid||0)/3500);
+  t.flat=Math.min(1,(f.flatness||0)*6);
+  t.flux=Math.min(1,(f.flux||0)*3.0);
+  t.valence=f.valence!==undefined?f.valence:0.5;
+  t.arousal=f.arousal!==undefined?f.arousal:0.5;
+  if(f.chroma) for(let i=0;i<12;i++) S.chromaT[i]=f.chroma[i];
+  if(f.chord && f.chord!==lastChord){
+    lastChord=f.chord; S.history.push(f.chord);
+    const rgb=hueToRgb(chordToHue(f.chord));
+    const bright=f.chord.endsWith(':min')?0.72:1.0;
+    S.chordT=[rgb[0]*bright+0.08, rgb[1]*bright+0.08, rgb[2]*bright+0.08];
+    drawRibbon();
+  }
+  updateHUD(f);
+}
+const es=new EventSource('/stream');
+es.onopen=()=>document.getElementById('stat').textContent='live';
+es.onerror=()=>document.getElementById('stat').textContent='reconnecting...';
+es.onmessage=(e)=>{ try{ onFrame(JSON.parse(e.data)); }catch(err){} };
+
+let t0=performance.now();
+function loop(){
+  const now=performance.now();
+  const dt=Math.min(0.05,(now-t0)/1000); t0=now;
+  const lerp=(a,b,k)=>a+(b-a)*k;
+  const k=1-Math.pow(0.0015,dt);
+  for(const key in S.cur) S.cur[key]=lerp(S.cur[key],S.target[key],k);
+  const kc=1-Math.pow(0.02,dt);
+  for(let i=0;i<3;i++) S.chord[i]=lerp(S.chord[i],S.chordT[i],kc);
+  const kch=1-Math.pow(0.005,dt);
+  for(let i=0;i<12;i++) S.chroma[i]=lerp(S.chroma[i],S.chromaT[i],kch);
+  if(gl){
+    gl.useProgram(prog);
+    gl.uniform2f(uni.uRes, canvas.width, canvas.height);
+    gl.uniform1f(uni.uTime, now/1000);
+    gl.uniform1f(uni.uBeat, S.cur.beat);
+    gl.uniform1f(uni.uDown, S.cur.down);
+    gl.uniform1f(uni.uEnergy, S.cur.energy);
+    gl.uniform1f(uni.uCent, S.cur.cent);
+    gl.uniform1f(uni.uFlat, S.cur.flat);
+    gl.uniform1f(uni.uFlux, S.cur.flux);
+    gl.uniform1f(uni.uValence, S.cur.valence);
+    gl.uniform1f(uni.uArousal, S.cur.arousal);
+    gl.uniform1f(uni.uBPM, S.bpm||120);
+    gl.uniform3f(uni.uChord, S.chord[0], S.chord[1], S.chord[2]);
+    gl.uniform1fv(uni.uChroma, S.chroma);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>

@@ -1,0 +1,96 @@
+{
+  "graph": "key_probe",
+  "external_data": false,
+  "decoder": "none",
+  "n_backbone_layers": 13,
+  "batch_size": 1,
+  "dynamic_batch": false,
+  "opset": 17,
+  "source_checkpoint": "streaming_26M_r0/best.pt",
+  "epoch": 405,
+  "model_type": "LSTM",
+  "n_classes": 24,
+  "emb_dim": 432,
+  "mert_layer": "average",
+  "pool_factor": 5,
+  "sample_rate": 24000,
+  "hop_size": 320,
+  "lstm_hidden_dim": 256,
+  "lstm_num_layers": 2,
+  "backbone": "small_streaming",
+  "mert_align_checkpoint": "streaming_26M_r0.ckpt",
+  "train_readout": "final",
+  "crop_duration": 10.0,
+  "n_params": 1239064,
+  "label_rate": 15.0,
+  "key_labels": [
+    "C major",
+    "C# major",
+    "D major",
+    "D# major",
+    "E major",
+    "F major",
+    "F# major",
+    "G major",
+    "G# major",
+    "A major",
+    "A# major",
+    "B major",
+    "C minor",
+    "C# minor",
+    "D minor",
+    "D# minor",
+    "E minor",
+    "F minor",
+    "F# minor",
+    "G minor",
+    "G# minor",
+    "A minor",
+    "A# minor",
+    "B minor"
+  ],
+  "mode": "streaming",
+  "chunk_frames": 15,
+  "label_frames": 3,
+  "features_input": {
+    "name": "features",
+    "shape": [
+      1,
+      13,
+      15,
+      432
+    ],
+    "dtype": "float32"
+  },
+  "logits_output": {
+    "name": "logits",
+    "shape": [
+      1,
+      3,
+      24
+    ],
+    "running": true
+  },
+  "state": [
+    {
+      "name": "h0",
+      "output": "h_out",
+      "shape": [
+        2,
+        1,
+        256
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "c0",
+      "output": "c_out",
+      "shape": [
+        2,
+        1,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ]
+}

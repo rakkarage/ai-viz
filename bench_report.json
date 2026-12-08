@@ -1,0 +1,49 @@
+{
+  "label": "test_track.wav",
+  "duration_s": 32.0,
+  "ground_truth": {
+    "bpm": 120,
+    "key": "C major",
+    "chords": [
+      "C:maj",
+      "A:min",
+      "F:maj",
+      "G:maj"
+    ]
+  },
+  "accuracy": {
+    "chord_root_frame_accuracy": 0.925,
+    "beat_f1": 0.952,
+    "beat_precision": 0.983,
+    "beat_recall": 0.922,
+    "downbeat_f1": 0.909,
+    "key_detected": "C major",
+    "key_correct": true,
+    "bpm_estimated": 121.6,
+    "bpm_error": 1.62
+  },
+  "latency": {
+    "inference_ms_mean": 60.52,
+    "inference_ms_p95": 71.79,
+    "inference_ms_max": 108.58,
+    "realtime_factor_x": 3.3,
+    "algorithmic_latency_ms": 200,
+    "measured_beat_lag_ms": 0.0
+  },
+  "senses": {
+    "chord_classes": 121,
+    "key_classes": 24,
+    "beat_rate_hz": 75.0,
+    "dsp_frame_rate_hz": 60.0,
+    "dsp_features": [
+      "rms",
+      "spectral_centroid",
+      "spectral_spread",
+      "spectral_flatness",
+      "spectral_rolloff",
+      "spectral_flux",
+      "chroma12",
+      "mfcc13"
+    ]
+  }
+}
