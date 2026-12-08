@@ -28,12 +28,28 @@
   #ribbon{display:flex;gap:3px;margin-top:8px;height:20px}
   #ribbon span{flex:1;border-radius:3px;background:rgba(255,255,255,.10);
     font-size:8px;color:#dceaf7;display:flex;align-items:center;justify-content:center;overflow:hidden}
-  #status{position:fixed;right:18px;bottom:18px;padding:9px 13px;color:var(--dim);font-size:11px}
+  #status{position:fixed;right:18px;bottom:18px;padding:9px 13px;color:var(--dim);font-size:11px;max-width:min(420px,calc(100vw - 36px))}
   #status b{color:var(--accent);font-weight:600}
   #legend{position:fixed;right:18px;top:18px;padding:11px 14px;width:214px;color:var(--dim);font-size:11px}
   #legend div{display:flex;justify-content:space-between;padding:2px 0}
   #legend b{color:#cfe2f2;font-weight:500}
   #legend h2{font-size:10px;letter-spacing:.22em;margin:0 0 8px;color:#6f8196;font-weight:600}
+  #transport{left:18px;bottom:18px;padding:10px 12px;width:min(420px,calc(100vw - 36px));display:flex;flex-direction:column;gap:8px}
+  #transport .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  button,.filebtn{appearance:none;border:1px solid var(--stroke);background:rgba(255,255,255,.06);color:var(--text);
+    padding:7px 10px;border-radius:9px;font:inherit;cursor:pointer}
+  button:hover,.filebtn:hover{background:rgba(255,255,255,.12)}
+  button.primary{background:rgba(122,215,255,.16);border-color:rgba(122,215,255,.35);color:#cfefff}
+  button:disabled{opacity:.45;cursor:default}
+  #scrub{width:100%;accent-color:var(--accent)}
+  #time{color:var(--dim);font-size:11px;min-width:92px;text-align:right}
+  #modeNote{color:var(--dim);font-size:11px;line-height:1.35}
+  #fileInput{display:none}
+  @media (max-width: 760px){
+    #legend{display:none}
+    #hud{width:240px}
+    #transport{width:calc(100vw - 36px)}
+  }
 </style>
 </head>
 <body>
@@ -64,7 +80,20 @@
   <div><span>arousal</span><b>chaos</b></div>
 </div>
 
-<div class="panel" id="status">status <b id="stat">connecting...</b></div>
+<div class="panel" id="transport">
+  <div class="controls">
+    <button id="demoBtn" class="primary">Play demo</button>
+    <button id="playBtn" disabled>Play</button>
+    <label class="filebtn" for="fileInput">Load audio</label>
+    <input id="fileInput" type="file" accept="audio/*">
+    <span id="time">0:00 / 0:00</span>
+  </div>
+  <input id="scrub" type="range" min="0" max="0" value="0" step="0.01">
+  <div id="modeNote">Static demo uses a precomputed AI timeline (GitHub Pages friendly). For live mic/file analysis, run <code>python3 engine/server.py</code>.</div>
+</div>
+
+<div class="panel" id="status">status <b id="stat">loading...</b></div>
+<audio id="audio" preload="auto" crossorigin="anonymous"></audio>
 
 <script>
 const VS = `#version 300 es
@@ -260,15 +289,277 @@ function onFrame(f){
   }
   updateHUD(f);
 }
-const es=new EventSource('/stream');
-es.onopen=()=>document.getElementById('stat').textContent='live';
-es.onerror=()=>document.getElementById('stat').textContent='reconnecting...';
-es.onmessage=(e)=>{ try{ onFrame(JSON.parse(e.data)); }catch(err){} };
 
+// ---------- playback / data source ----------
+const audio = document.getElementById('audio');
+const demoBtn = document.getElementById('demoBtn');
+const playBtn = document.getElementById('playBtn');
+const fileInput = document.getElementById('fileInput');
+const scrub = document.getElementById('scrub');
+const timeEl = document.getElementById('time');
+const statEl = document.getElementById('stat');
+const modeNote = document.getElementById('modeNote');
+
+let mode = 'idle';           // idle | demo | file | live
+let timeline = null;         // {meta, frames, chords}
+let frameIdx = 0;
+let sse = null;
+let sseOpened = false;
+let audioCtx = null, analyser = null, analyserBuf = null, mediaNode = null;
+
+function fmtTime(s){
+  if(!isFinite(s) || s < 0) s = 0;
+  const m = Math.floor(s/60);
+  const ss = Math.floor(s%60).toString().padStart(2,'0');
+  return m + ':' + ss;
+}
+function setStatus(text){ statEl.textContent = text; }
+function setModeNote(text){ modeNote.textContent = text; }
+
+function resetVisualState(){
+  S.target.beat=0; S.target.down=0; S.target.energy=0; S.target.cent=0.5;
+  S.target.flat=0; S.target.flux=0; S.target.valence=0.5; S.target.arousal=0.5;
+  S.chroma.fill(0); S.chromaT.fill(0);
+  S.history.length = 0; lastChord = null; frameIdx = 0;
+  S.bpm = null; S.beats = 0; S.bars = 0; S.chordName='-'; S.key='-'; S.conf=0;
+  drawRibbon(); drawChroma();
+  updateHUD({chord:'-', chord_conf:0, key:'-', bpm:null, beat_count:0, downbeat_count:0, valence:0.5, arousal:0.5});
+}
+
+function loadTimelineData(data){
+  timeline = data;
+  frameIdx = 0;
+  // rebuild chord ribbon history up to start
+  S.history.length = 0;
+  lastChord = null;
+  if (timeline.chords) {
+    // history will be rebuilt as frames are consumed
+  }
+  setModeNote('Demo mode: audio plays in your browser while a precomputed AI timeline drives the visualizer. ' +
+    (timeline.meta ? ('(' + timeline.meta.frames + ' frames, ' + timeline.meta.duration_s.toFixed(1) + 's)') : ''));
+}
+
+function frameAtTime(t){
+  if(!timeline || !timeline.frames || !timeline.frames.length) return null;
+  const frames = timeline.frames;
+  // advance forward from frameIdx
+  while(frameIdx + 1 < frames.length && frames[frameIdx + 1].t <= t) frameIdx++;
+  // handle seek backwards
+  while(frameIdx > 0 && frames[frameIdx].t > t) frameIdx--;
+  return frames[frameIdx];
+}
+
+function syncToAudio(){
+  if(mode !== 'demo' && mode !== 'file-timeline') return;
+  if(!timeline) return;
+  const t = audio.currentTime;
+  // if user seeked backwards, rebuild ribbon history
+  if(frameIdx > 0 && timeline.frames[frameIdx].t > t + 0.25){
+    frameIdx = 0;
+    S.history.length = 0;
+    lastChord = null;
+    // replay chord changes up to t
+    if(timeline.chords){
+      for(const c of timeline.chords){ if(c.t <= t){ S.history.push(c.chord); lastChord = c.chord; } }
+      S.history = S.history.slice(-10);
+      drawRibbon();
+    }
+  }
+  const f = frameAtTime(t);
+  if(f) onFrame(f);
+}
+
+async function loadDemo(){
+  try{
+    setStatus('loading demo...');
+    demoBtn.disabled = true;
+    // load timeline first
+    const res = await fetch('demo/timeline.json', {cache:'no-store'});
+    if(!res.ok) throw new Error('timeline HTTP ' + res.status);
+    const data = await res.json();
+    loadTimelineData(data);
+    // wire audio
+    audio.src = 'demo/test_track.wav';
+    audio.load();
+    mode = 'demo';
+    playBtn.disabled = false;
+    scrub.max = (data.meta && data.meta.duration_s) || 0;
+    // show first frame immediately
+    if (timeline.frames && timeline.frames.length) onFrame(timeline.frames[0]);
+    setStatus('demo ready');
+    // autoplay on click gesture
+    await playAudio();
+  }catch(err){
+    console.error(err);
+    setStatus('demo load failed');
+    setModeNote('Could not load demo assets. If you opened this file directly, serve the folder over HTTP (or use GitHub Pages). Error: ' + err.message);
+    demoBtn.disabled = false;
+  }
+}
+
+async function playAudio(){
+  try{
+    // if in plain-file mode with no timeline, set up analyser for basic reactivity
+    if(mode === 'file-audio') ensureAnalyser();
+    await audio.play();
+    playBtn.textContent = 'Pause';
+    setStatus(mode === 'live' ? 'live' : (mode + ' playing'));
+  }catch(err){
+    console.error(err);
+    setStatus('play blocked');
+  }
+}
+
+function pauseAudio(){
+  audio.pause();
+  playBtn.textContent = 'Play';
+  setStatus(mode + ' paused');
+}
+
+playBtn.addEventListener('click', async ()=>{
+  if(audio.paused) await playAudio(); else pauseAudio();
+});
+demoBtn.addEventListener('click', ()=>{ if(mode === 'live') return; loadDemo(); });
+
+audio.addEventListener('loadedmetadata', ()=>{
+  scrub.max = audio.duration || 0;
+  updateTimeUI();
+});
+audio.addEventListener('timeupdate', ()=>{ updateTimeUI(); if((mode==='demo'||mode==='file-timeline') && timeline) syncToAudio(); });
+audio.addEventListener('ended', ()=>{ playBtn.textContent = 'Play'; setStatus(mode + ' ended'); });
+audio.addEventListener('play', ()=>{ playBtn.textContent = 'Pause'; });
+audio.addEventListener('pause', ()=>{ if(!audio.ended) playBtn.textContent = 'Play'; });
+
+function updateTimeUI(){
+  const cur = audio.currentTime || 0;
+  const dur = audio.duration || (timeline && timeline.meta && timeline.meta.duration_s) || 0;
+  if(!scrub.matches(':active')) scrub.value = cur;
+  timeEl.textContent = fmtTime(cur) + ' / ' + fmtTime(dur);
+}
+
+scrub.addEventListener('input', ()=>{
+  audio.currentTime = parseFloat(scrub.value || '0');
+  if(timeline) { syncToAudio(); }
+  updateTimeUI();
+});
+
+// ---------- user audio file (no AI timeline, basic reactivity) ----------
+fileInput.addEventListener('change', async (e)=>{
+  const file = e.target.files && e.target.files[0];
+  if(!file) return;
+  // stop SSE-driven live mode for local file playback
+  if(sse){ try{sse.close();}catch(_){} sse = null; }
+  resetVisualState();
+  timeline = null;
+  mode = 'file-audio';
+  const url = URL.createObjectURL(file);
+  audio.src = url;
+  audio.load();
+  playBtn.disabled = false;
+  demoBtn.disabled = false;
+  setStatus('audio loaded');
+  setModeNote('Playing your audio file with basic audio-reactive visuals (no AI timeline). ' +
+    'For full AI analysis (chords/key/beats), run the Python server: python3 engine/server.py --audio yourfile.mp3');
+  try{ await playAudio(); }catch(_){}
+});
+
+// ---------- basic WebAudio analyser for file-only mode ----------
+function ensureAnalyser(){
+  if(analyser) { if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{}); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if(!AC) return;
+  audioCtx = new AC();
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyserBuf = new Uint8Array(analyser.frequencyBinCount);
+  mediaNode = audioCtx.createMediaElementSource(audio);
+  mediaNode.connect(analyser);
+  analyser.connect(audioCtx.destination);
+}
+
+function analyserTick(){
+  if(mode !== 'file-audio' || !analyser || audio.paused) return;
+  analyser.getByteFrequencyData(analyserBuf);
+  // compute simple features
+  let sum=0, wsum=0;
+  for(let i=0;i<analyserBuf.length;i++){ const v=analyserBuf[i]/255; sum += v*v; wsum += v*v*i; }
+  const n = analyserBuf.length;
+  const rms = Math.sqrt(sum / n);
+  const centroid = sum > 0 ? (wsum/sum) * (audioCtx.sampleRate/2) / n : 0;
+  // crude chroma from FFT bins
+  const chroma = new Array(12).fill(0);
+  const binHz = audioCtx.sampleRate / analyser.fftSize;
+  for(let i=1;i<analyserBuf.length;i++){
+    const hz = i * binHz;
+    if(hz < 60 || hz > 5000) continue;
+    const midi = 69 + 12 * Math.log2(hz / 440);
+    const pc = ((Math.round(midi) % 12) + 12) % 12;
+    chroma[pc] += (analyserBuf[i]/255);
+  }
+  const csum = chroma.reduce((a,b)=>a+b,0) || 1;
+  for(let i=0;i<12;i++) chroma[i] /= csum;
+  // fake but pleasant frame
+  const t = audio.currentTime;
+  onFrame({
+    t, rms, centroid, flatness: 0.2, flux: rms*0.8,
+    chroma, chord: S.chordName !== '-' ? S.chordName : 'N',
+    chord_conf: 0, key: S.key !== '-' ? S.key : '-',
+    bpm: null, beat: Math.max(0, (rms-0.18)*2.5), downbeat: 0,
+    beat_count: S.beats, downbeat_count: S.bars,
+    arousal: Math.min(1, rms*2.2), valence: 0.5,
+  });
+}
+// ---------- SSE live mode (Python server) ----------
+function trySSE(){
+  try{
+    sse = new EventSource('/stream');
+    sse.onopen = () => {
+      sseOpened = true;
+      mode = 'live';
+      setStatus('live (server)');
+      setModeNote('Live mode: receiving real-time AI analysis from the local Python server. Load an audio file to switch to local browser playback instead.');
+      demoBtn.disabled = true;
+      playBtn.disabled = true;
+    };
+    sse.onerror = () => {
+      if(!sseOpened){
+        // no server - static mode
+        try{sse.close();}catch(_){}
+        sse = null;
+        mode = 'idle';
+        setStatus('static mode');
+        setModeNote('Static demo uses a precomputed AI timeline (GitHub Pages friendly). Click “Play demo”, or load your own audio file. For live AI analysis, run: python3 engine/server.py --audio yourfile.mp3');
+        playBtn.disabled = true;
+        // auto-load demo if requested
+        const p = new URLSearchParams(location.search);
+        if(p.has('demo') || p.has('autoplay')) loadDemo();
+      } else {
+        setStatus('reconnecting...');
+      }
+    };
+    sse.onmessage = (e) => {
+      try{ onFrame(JSON.parse(e.data)); }catch(err){}
+    };
+  }catch(err){
+    mode = 'idle';
+    setStatus('static mode');
+  }
+}
+trySSE();
+
+// ---------- render loop ----------
 let t0=performance.now();
 function loop(){
   const now=performance.now();
   const dt=Math.min(0.05,(now-t0)/1000); t0=now;
+
+  // drive timeline from audio when in demo/file-timeline mode
+  if((mode === 'demo' || mode === 'file-timeline') && !audio.paused){
+    syncToAudio();
+  }
+  // basic analyser for raw audio files without timeline
+  analyserTick();
+
   const lerp=(a,b,k)=>a+(b-a)*k;
   const k=1-Math.pow(0.0015,dt);
   for(const key in S.cur) S.cur[key]=lerp(S.cur[key],S.target[key],k);

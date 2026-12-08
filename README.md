@@ -8,6 +8,21 @@ bar. The renderer turns that into colour, structure and motion.
 
 ## Quickstart
 
+### Static demo (GitHub Pages)
+
+The `docs/` folder is a static, serverless build that works on GitHub Pages. It plays
+the bundled test track **and** drives the visualizer from a precomputed AI timeline (the
+same MuSTream analysis, exported ahead of time) — no Python, no models, no backend.
+
+- Open `docs/index.html` via GitHub Pages (or any static file host).
+- Click **Play demo** to hear the audio and watch the AI-driven visualisation in sync.
+- Use **Load audio** to play your own file with basic audio-reactive visuals.
+
+To deploy on GitHub Pages: in the repo settings, set Pages source to **GitHub Actions**
+(the included workflow deploys `docs/`), or serve `docs/` from the `main` branch.
+
+### Live AI mode (local)
+
 ```bash
 cd ai-viz
 
@@ -28,6 +43,15 @@ python3 engine/server.py --audio song.mp3 --osc-port 9000
 Requirements: Python 3.9+, `numpy`, `onnxruntime`, and `ffmpeg` for anything that is not
 a 16-bit mono WAV. The MuSTream ONNX models are already in `models/` (26M backbone plus
 chord / key / beat probes, about 120 MB).
+
+### Export a timeline for the static player
+
+```bash
+.venv/bin/python engine/export_timeline.py \
+  --audio /path/to/song.mp3 \
+  --out docs/demo/timeline.json
+# then copy the audio alongside docs/demo/ and point docs/index.html at it
+```
 
 ## What you see
 
