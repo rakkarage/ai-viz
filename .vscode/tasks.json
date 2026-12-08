@@ -1,0 +1,72 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "AI-Viz: Setup env (uv)",
+      "type": "shell",
+      "command": "uv venv --python 3.11 || uv venv; uv pip install numpy onnxruntime",
+      "problemMatcher": [],
+      "detail": "Create .venv and install Python deps (numpy, onnxruntime). Requires uv + ffmpeg installed on system."
+    },
+    {
+      "label": "AI-Viz: Run (test track, loop)",
+      "type": "shell",
+      "command": "uv run --with numpy --with onnxruntime python engine/server.py --audio audio/test_track.wav --loop",
+      "problemMatcher": [],
+      "detail": "Run the visualizer on the bundled test track. Open http://127.0.0.1:8765"
+    },
+    {
+      "label": "AI-Viz: Run (audio file)",
+      "type": "shell",
+      "command": "uv run --with numpy --with onnxruntime python engine/server.py --audio \"${input:audioFile}\" ${input:loopFlag}",
+      "problemMatcher": [],
+      "detail": "Run the visualizer on a chosen audio file."
+    },
+    {
+      "label": "AI-Viz: Run (mic)",
+      "type": "shell",
+      "command": "uv run --with numpy --with onnxruntime python engine/server.py --mic",
+      "problemMatcher": [],
+      "detail": "Run the visualizer from live mic input (requires ffmpeg)."
+    },
+    {
+      "label": "AI-Viz: Run (DSP only, no AI)",
+      "type": "shell",
+      "command": "uv run --with numpy --with onnxruntime python engine/server.py --audio audio/test_track.wav --loop --no-ai",
+      "problemMatcher": [],
+      "detail": "Run without MuSTream/onnxruntime model layer (DSP-only visuals)."
+    },
+    {
+      "label": "AI-Viz: Evaluate",
+      "type": "shell",
+      "command": "uv run --with numpy --with onnxruntime python engine/evaluate.py",
+      "problemMatcher": [],
+      "detail": "Score accuracy + measure latency; writes bench_report.json."
+    },
+    {
+      "label": "AI-Viz: Make test audio",
+      "type": "shell",
+      "command": "uv run --with numpy python engine/make_test_audio.py",
+      "problemMatcher": [],
+      "detail": "Synthesise the test track with known chords/key/beat."
+    }
+  ],
+  "inputs": [
+    {
+      "id": "audioFile",
+      "type": "promptString",
+      "description": "Path to audio file (wav/mp3/flac/...)",
+      "default": "audio/test_track.wav"
+    },
+    {
+      "id": "loopFlag",
+      "type": "pickString",
+      "description": "Loop playback?",
+      "options": [
+        "--loop",
+        ""
+      ],
+      "default": "--loop"
+    }
+  ]
+}
