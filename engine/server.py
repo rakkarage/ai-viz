@@ -20,6 +20,7 @@ import threading
 import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from analyzer import Analyzer           # noqa: E402
@@ -176,7 +177,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = self.path.split("?")[0]
+        # Decode URL-escaped filenames (e.g. spaces in local demo track names).
+        path = unquote(self.path.split("?")[0])
         if path in ("/", "/index.html"):
             return self._serve_file(os.path.join(VIS_DIR, "index.html"), "text/html; charset=utf-8")
         if path in ("/3d", "/3d.html"):
@@ -228,6 +230,9 @@ class Handler(BaseHTTPRequestHandler):
         elif target.endswith(".json"): ctype = "application/json; charset=utf-8"
         elif target.endswith(".wav"): ctype = "audio/wav"
         elif target.endswith(".mp3"): ctype = "audio/mpeg"
+        elif target.endswith(".mp4"): ctype = "video/mp4"
+        elif target.endswith(".m4a"): ctype = "audio/mp4"
+        elif target.endswith(".webm"): ctype = "video/webm"
         elif target.endswith(".png"): ctype = "image/png"
         with open(target, "rb") as f:
             self._send(200, f.read(), ctype)
