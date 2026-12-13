@@ -179,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             return self._serve_file(os.path.join(VIS_DIR, "index.html"), "text/html; charset=utf-8")
+        if path in ("/3d", "/3d.html"):
+            return self._serve_file(os.path.join(VIS_DIR, "3d.html"), "text/html; charset=utf-8")
         if path == "/stream":
             return self._stream()
         if path == "/api/state":
@@ -198,12 +200,36 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(chords))
         if path == "/health":
             return self._send(200, json.dumps({"ok": True}))
-        return self._send(404, json.dumps({"error": "not found"}))
+        # static files: /demo/* from docs/demo, else from visualizer/
+        if path.startswith("/demo/"):
+            rel = path[len("/demo/"):]
+            base = os.path.join(ROOT, "docs", "demo")
+            return self._serve_static(base, rel)
+        rel = path.lstrip("/")
+        return self._serve_static(VIS_DIR, rel)
 
     def _serve_file(self, path, ctype):
         if not os.path.exists(path):
             return self._send(404, json.dumps({"error": "missing visualizer"}))
         with open(path, "rb") as f:
+            self._send(200, f.read(), ctype)
+
+    def _serve_static(self, base, rel):
+        # prevent path traversal
+        target = os.path.normpath(os.path.join(base, rel))
+        if not target.startswith(os.path.normpath(base)):
+            return self._send(403, json.dumps({"error": "forbidden"}))
+        if not os.path.isfile(target):
+            return self._send(404, json.dumps({"error": "not found"}))
+        ctype = "application/octet-stream"
+        if target.endswith(".html"): ctype = "text/html; charset=utf-8"
+        elif target.endswith(".js"): ctype = "text/javascript; charset=utf-8"
+        elif target.endswith(".css"): ctype = "text/css; charset=utf-8"
+        elif target.endswith(".json"): ctype = "application/json; charset=utf-8"
+        elif target.endswith(".wav"): ctype = "audio/wav"
+        elif target.endswith(".mp3"): ctype = "audio/mpeg"
+        elif target.endswith(".png"): ctype = "image/png"
+        with open(target, "rb") as f:
             self._send(200, f.read(), ctype)
 
     def _stream(self):

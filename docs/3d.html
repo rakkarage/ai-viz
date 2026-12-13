@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ai-viz 3D — mini planet</title>
+<style>
+  :root{ --panel:rgba(10,14,22,.58); --stroke:rgba(255,255,255,.14); --text:#e8f1fb; --dim:#9bb0c6; --accent:#9fd8ff; }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:#05070c;color:var(--text);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .panel{position:fixed;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);background:var(--panel);border:1px solid var(--stroke);border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+  #hud{left:16px;top:16px;padding:12px 14px;width:260px}
+  #hud h1{margin:0 0 8px;font-size:10px;letter-spacing:.22em;color:var(--dim);font-weight:600}
+  #chord{font-size:26px;margin:2px 0 6px}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-bottom:1px dashed rgba(255,255,255,.07);font-size:12px}
+  .row:last-child{border-bottom:0}
+  .k{color:var(--dim)} .v{color:var(--text)}
+  #transport{left:16px;bottom:16px;padding:10px 12px;width:min(460px,calc(100vw - 32px));display:flex;flex-direction:column;gap:8px}
+  .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  button,.filebtn{appearance:none;border:1px solid var(--stroke);background:rgba(255,255,255,.06);color:var(--text);padding:7px 10px;border-radius:9px;font:inherit;cursor:pointer}
+  button:hover,.filebtn:hover{background:rgba(255,255,255,.12)}
+  button.primary{background:rgba(140,210,255,.16);border-color:rgba(140,210,255,.35)}
+  #scrub{width:100%;accent-color:var(--accent)}
+  #time{color:var(--dim);font-size:11px;min-width:92px;text-align:right}
+  #note{color:var(--dim);font-size:11px;line-height:1.35}
+  #status{right:16px;top:16px;padding:8px 12px;color:var(--dim);font-size:11px;max-width:min(420px,calc(100vw - 32px))}
+  #status b{color:var(--accent)}
+  #help{right:16px;bottom:16px;padding:8px 12px;color:var(--dim);font-size:11px}
+  @media (max-width:700px){ #help{display:none} #hud{width:220px} }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="panel" id="hud">
+  <h1>MINI PLANET / AI LISTENING</h1>
+  <div id="chord">-</div>
+  <div class="row"><span class="k">KEY</span><span class="v" id="key">-</span></div>
+  <div class="row"><span class="k">BPM</span><span class="v" id="bpm">-</span></div>
+  <div class="row"><span class="k">BEAT / BAR</span><span class="v" id="beat">0 / 0</span></div>
+  <div class="row"><span class="k">TENSION</span><span class="v" id="tension">-</span></div>
+  <div class="row"><span class="k">MOOD v/a</span><span class="v" id="mood">-</span></div>
+</div>
+
+<div class="panel" id="transport">
+  <div class="controls">
+    <button id="demoBtn" class="primary">Play demo</button>
+    <button id="playBtn" disabled>Play</button>
+    <label class="filebtn">Load audio<input id="fileInput" type="file" accept="audio/*,video/*,.mp3,.wav,.m4a,.mp4,.webm,.mov" style="display:none"></label>
+    <span id="time">0:00 / 0:00</span>
+  </div>
+  <input id="scrub" type="range" min="0" max="0" value="0" step="0.01">
+  <div id="note">Lowpoly mini-planet prototype. Driven by a precomputed AI timeline (offline analysis, real-time 3D). Anticipation: beat forms wind up before the hit.</div>
+</div>
+
+<div class="panel" id="status">status <b id="stat">loading…</b></div>
+<div class="panel" id="help">drag to orbit · scroll to zoom · right-drag to pan</div>
+<audio id="audio" preload="auto" crossorigin="anonymous"></audio>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const statEl = document.getElementById('stat');
+const noteEl = document.getElementById('note');
+const setStatus = (s) => statEl.textContent = s;
+const setNote = (s) => noteEl.textContent = s;
+
+// ---------- renderer / scene ----------
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x070a12, 1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0a0f1a, 0.018);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 200);
+camera.position.set(0, 5.5, 14);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.target.set(0, 1.0, 0);
+controls.minDistance = 6;
+controls.maxDistance = 40;
+controls.maxPolarAngle = Math.PI * 0.88;
+
+const amb = new THREE.AmbientLight(0xbfd6ff, 0.65);
+scene.add(amb);
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.1);
+keyLight.position.set(6, 10, 6);
+scene.add(keyLight);
+const rim = new THREE.DirectionalLight(0x88aaff, 0.6);
+rim.position.set(-8, 4, -6);
+scene.add(rim);
+
+// starfield
+{
+  const g = new THREE.BufferGeometry();
+  const N = 800;
+  const p = new Float32Array(N*3);
+  for(let i=0;i<N;i++){
+    const r = 40 + Math.random()*50;
+    const th = Math.random()*Math.PI*2;
+    const ph = Math.acos(2*Math.random()-1);
+    p[i*3]=r*Math.sin(ph)*Math.cos(th);
+    p[i*3+1]=r*Math.cos(ph)*0.6 + 10;
+    p[i*3+2]=r*Math.sin(ph)*Math.sin(th);
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(p,3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({color:0xcfe3ff, size:0.12, transparent:true, opacity:0.8})));
+}
+
+// ---------- mini planet ----------
+const PLANET_R = 4.0;
+const planetGeo = new THREE.IcosahedronGeometry(PLANET_R, 4); // lowpoly but smooth enough to deform
+planetGeo.computeVertexNormals();
+const planetMat = new THREE.MeshStandardMaterial({ color: 0x3f6fb3, roughness: 0.85, metalness: 0.05, flatShading: true });
+const planet = new THREE.Mesh(planetGeo, planetMat);
+planet.position.y = 0;
+scene.add(planet);
+
+// a subtle "ocean" wireframe shell to sell the mini-planet curvature
+const wire = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(PLANET_R*1.005, 2),
+  new THREE.MeshBasicMaterial({ color: 0x9fd8ff, wireframe: true, transparent: true, opacity: 0.06 })
+);
+planet.add(wire);
+
+// horizon ring / atmosphere glow
+const atmo = new THREE.Mesh(
+  new THREE.RingGeometry(PLANET_R*1.02, PLANET_R*1.35, 96),
+  new THREE.MeshBasicMaterial({ color: 0x7fc6ff, transparent: true, opacity: 0.08, side: THREE.DoubleSide })
+);
+atmo.rotation.x = Math.PI/2;
+atmo.position.y = -0.2;
+scene.add(atmo);
+
+// store base positions for deformation
+const posAttr = planetGeo.getAttribute('position');
+const basePos = new Float32Array(posAttr.array.length);
+basePos.set(posAttr.array);
+const vtx = new THREE.Vector3();
+// ---------- chroma pillars (12 pitch classes around the planet) ----------
+const PITCH = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const ROOT_HUE = {'C':0.02,'C#':0.08,'D':0.12,'D#':0.18,'E':0.28,'F':0.55,'F#':0.62,'G':0.36,'G#':0.44,'A':0.06,'A#':0.92,'B':0.74};
+function hueToRgb(h, s=0.7, l=0.58){
+  const f=(n)=>{ const k=(n+h*12)%12; return l - s*Math.min(l,1-l)*Math.max(-1,Math.min(k-3,Math.min(9-k,1))); };
+  return [f(0),f(8),f(4)];
+}
+function chordColor(chord){
+  if(!chord || chord==='N' || chord==='?') return new THREE.Color(0x6ea8ff);
+  const root = chord.split(':')[0];
+  const base = ROOT_HUE[root] ?? 0.58;
+  const minor = chord.endsWith(':min');
+  const [r,g,b] = hueToRgb((base + (minor?0.48:0))%1, minor?0.45:0.72, minor?0.46:0.6);
+  return new THREE.Color(r,g,b);
+}
+
+const pillarGroup = new THREE.Group();
+scene.add(pillarGroup);
+const pillars = [];
+for(let i=0;i<12;i++){
+  const ang = (i/12)*Math.PI*2 - Math.PI/2;
+  const r = PLANET_R + 0.25;
+  // place on "equator" band, slightly above horizon for visibility
+  const lat = 0.28 + (i%2)*0.06;
+  const x = Math.cos(ang) * Math.cos(lat) * r;
+  const y = Math.sin(lat) * r;
+  const z = Math.sin(ang) * Math.cos(lat) * r;
+  const geo = new THREE.ConeGeometry(0.22, 1.2, 5); // lowpoly crystal
+  const mat = new THREE.MeshStandardMaterial({ color: 0x7fc6ff, roughness:0.35, metalness:0.1, flatShading:true, transparent:true, opacity:0.95 });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x,y,z);
+  // orient outward from planet center
+  m.lookAt(m.position.clone().multiplyScalar(2));
+  m.rotateX(Math.PI/2);
+  m.userData = { base: m.position.clone(), ang, lat, idx:i };
+  pillarGroup.add(m);
+  pillars.push(m);
+
+  // small base plinth
+  const base = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.26,0.32,0.12,6),
+    new THREE.MeshStandardMaterial({color:0x445066, flatShading:true, roughness:0.9})
+  );
+  base.position.copy(m.position).multiplyScalar(0.985);
+  base.lookAt(base.position.clone().multiplyScalar(2));
+  base.rotateX(Math.PI/2);
+  pillarGroup.add(base);
+}
+
+// ---------- beat satellites (anticipatory) ----------
+const beatGroup = new THREE.Group();
+scene.add(beatGroup);
+const beatSats = [];
+const SAT_N = 6;
+for(let i=0;i<SAT_N;i++){
+  const geo = new THREE.OctahedronGeometry(0.28, 0); // lowpoly
+  const mat = new THREE.MeshStandardMaterial({ color:0xffd38a, roughness:0.25, metalness:0.2, flatShading:true, emissive:0x331800, emissiveIntensity:0.2 });
+  const m = new THREE.Mesh(geo, mat);
+  m.userData = { phase: i/SAT_N, baseR: PLANET_R + 1.6 + (i%2)*0.35, jitter: (Math.random()-0.5)*0.4 };
+  beatGroup.add(m);
+  beatSats.push(m);
+}
+
+// downbeat shockwave ring
+const shockGeo = new THREE.RingGeometry(0.8, 1.0, 64);
+const shockMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent:true, opacity:0.0, side:THREE.DoubleSide });
+const shock = new THREE.Mesh(shockGeo, shockMat);
+shock.rotation.x = -Math.PI/2;
+shock.position.y = PLANET_R + 0.05;
+scene.add(shock);
+
+// a "tension arc" (architectural deformation visual) - a lowpoly torus that squeezes
+const arcGeo = new THREE.TorusGeometry(PLANET_R+2.2, 0.06, 6, 48);
+const arcMat = new THREE.MeshStandardMaterial({ color:0x9fd8ff, roughness:0.4, metalness:0.1, flatShading:true, transparent:true, opacity:0.35 });
+const arc = new THREE.Mesh(arcGeo, arcMat);
+arc.rotation.x = Math.PI/2;
+arc.position.y = 0.6;
+scene.add(arc);
+// ---------- state / timeline ----------
+const audio = document.getElementById('audio');
+const demoBtn = document.getElementById('demoBtn');
+const playBtn = document.getElementById('playBtn');
+const fileInput = document.getElementById('fileInput');
+const scrub = document.getElementById('scrub');
+const timeEl = document.getElementById('time');
+
+let timeline = null;
+let frameIdx = 0;
+let beatEvents = [];     // {t, type:'beat'|'downbeat'}
+let chordEvents = [];
+let tensionCurve = [];   // {t, v}
+let lastChord = null;
+
+const S = {
+  cur: { rms:0, flux:0, centroid:0.4, flat:0, valence:0.5, arousal:0.3, tension:0.2, beatPulse:0, downPulse:0 },
+  target: { rms:0, flux:0, centroid:0.4, flat:0, valence:0.5, arousal:0.3, tension:0.2, beatPulse:0, downPulse:0 },
+  chroma: new Array(12).fill(0),
+  chromaT: new Array(12).fill(0),
+  chord: 'N', key: '-', bpm: null, beatCount:0, downCount:0, conf:0,
+  color: new THREE.Color(0x6ea8ff),
+  colorT: new THREE.Color(0x6ea8ff),
+};
+
+function fmtTime(s){ if(!isFinite(s)||s<0) s=0; const m=Math.floor(s/60); return m+':'+String(Math.floor(s%60)).padStart(2,'0'); }
+function clamp(x,a,b){ return Math.max(a, Math.min(b,x)); }
+function lerp(a,b,k){ return a+(b-a)*k; }
+
+function buildEvents(frames){
+  beatEvents = [];
+  chordEvents = [];
+  tensionCurve = [];
+  let prevBeat=0, prevDown=0, prevChord=null, prevBC=0, prevDC=0;
+  for(let i=0;i<frames.length;i++){
+    const f = frames[i];
+    // detect beat/downbeat either by pulse rise or by count increment
+    const bc = f.beat_count||0, dc=f.downbeat_count||0;
+    const bPulse = f.beat||0, dPulse = f.downbeat||0;
+    if ((bc > prevBC) || (bPulse > 0.35 && prevBeat <= 0.35)) beatEvents.push({t:f.t, type:'beat'});
+    if ((dc > prevDC) || (dPulse > 0.35 && prevDown <= 0.35)) beatEvents.push({t:f.t, type:'downbeat'});
+    prevBC = bc; prevDC = dc; prevBeat = bPulse; prevDown = dPulse;
+    if (f.chord && f.chord !== prevChord){ chordEvents.push({t:f.t, chord:f.chord}); prevChord = f.chord; }
+    // tension proxy: combine energy, flux, arousal; smoothed later
+    const tval = clamp((f.rms||0)*2.2 + (f.flux||0)*2.0 + (f.arousal||0)*0.6, 0, 1.5) / 1.5;
+    tensionCurve.push({t:f.t, v:tval});
+  }
+  // smooth tension curve (simple moving average)
+  const win = 45; // ~0.75s
+  const sm = [];
+  for(let i=0;i<tensionCurve.length;i++){
+    let s=0,n=0; for(let j=Math.max(0,i-win); j<=Math.min(tensionCurve.length-1,i+win); j++){ s+=tensionCurve[j].v; n++; }
+    sm.push({t:tensionCurve[i].t, v:s/n});
+  }
+  tensionCurve = sm;
+}
+
+function sampleCurve(curve, t){
+  if(!curve.length) return 0;
+  // binary-ish scan using frameIdx-like approach not needed; linear scan is cheap at 60hz once per frame
+  // but we'll do a simple search
+  let lo=0, hi=curve.length-1;
+  while(lo<hi){ const mid=(lo+hi)>>1; if(curve[mid].t < t) lo=mid+1; else hi=mid; }
+  const i = Math.max(0, lo-1);
+  const a = curve[i], b = curve[Math.min(curve.length-1,i+1)];
+  if(!b || b.t===a.t) return a.v;
+  const k = clamp((t-a.t)/(b.t-a.t),0,1);
+  return a.v + (b.v-a.v)*k;
+}
+
+function frameAtTime(t){
+  if(!timeline || !timeline.frames || !timeline.frames.length) return null;
+  const frames = timeline.frames;
+  while(frameIdx + 1 < frames.length && frames[frameIdx+1].t <= t) frameIdx++;
+  while(frameIdx > 0 && frames[frameIdx].t > t) frameIdx--;
+  return frames[frameIdx];
+}
+
+function resetState(){
+  frameIdx = 0; lastChord = null;
+  S.chroma.fill(0); S.chromaT.fill(0);
+  S.target.rms=0;S.target.flux=0;S.target.beatPulse=0;S.target.downPulse=0;S.target.tension=0.2;
+  S.chord='N'; S.key='-'; S.bpm=null; S.beatCount=0; S.downCount=0; S.conf=0;
+}
+function applyFrame(f){
+  if(!f) return;
+  S.target.rms = clamp((f.rms||0)*2.8, 0, 1);
+  S.target.flux = clamp((f.flux||0)*2.2, 0, 1);
+  S.target.centroid = clamp((f.centroid||0)/4000, 0, 1);
+  S.target.flat = clamp((f.flatness||0)*6, 0, 1);
+  S.target.valence = f.valence ?? 0.5;
+  S.target.arousal = f.arousal ?? 0.3;
+  S.target.beatPulse = f.beat||0;
+  S.target.downPulse = f.downbeat||0;
+  if (f.chroma) for(let i=0;i<12;i++) S.chromaT[i] = f.chroma[i] || 0;
+  if (f.chord && f.chord !== lastChord){
+    lastChord = f.chord;
+    S.colorT.copy(chordColor(f.chord));
+  }
+  S.chord = f.chord || 'N';
+  S.key = f.key || '-';
+  S.bpm = f.bpm;
+  S.beatCount = f.beat_count||0;
+  S.downCount = f.downbeat_count||0;
+  S.conf = f.chord_conf||0;
+}
+
+// anticipation factor for next event of given type within lead time
+function anticipation(now, type, lead){
+  // find next event after now
+  // linear scan from recent position is fine (events small)
+  for(let i=0;i<beatEvents.length;i++){
+    const e = beatEvents[i];
+    if(e.type !== type) continue;
+    const dt = e.t - now; // positive if in future
+    if(dt >= 0 && dt <= lead){
+      // ramp up as we approach: 0 at lead, 1 at event
+      const p = 1 - dt/lead;
+      return p*p; // ease in
+    }
+    if(dt < 0 && dt > -0.08){
+      // just passed: return a small "landing" marker (negative-ish handled elsewhere)
+      return 1.0;
+    }
+    if(dt > lead) break; // events are sorted, no need to continue far
+  }
+  return 0;
+}
+
+function nextEventIn(now, type, lead){
+  for(let i=0;i<beatEvents.length;i++){
+    const e = beatEvents[i];
+    if(e.type !== type) continue;
+    const dt = e.t - now;
+    if(dt >= -0.05 && dt <= lead) return {dt, e};
+  }
+  return null;
+}
+function updateHUD(){
+  document.getElementById('chord').textContent = S.chord;
+  document.getElementById('chord').style.color = '#' + S.color.getHexString();
+  document.getElementById('key').textContent = S.key;
+  document.getElementById('bpm').textContent = S.bpm ? (S.bpm.toFixed(1) + ' bpm') : '-';
+  document.getElementById('beat').textContent = S.beatCount + ' / ' + S.downCount;
+  document.getElementById('tension').textContent = S.cur.tension.toFixed(2);
+  document.getElementById('mood').textContent = (S.cur.valence||0).toFixed(2) + ' / ' + (S.cur.arousal||0).toFixed(2);
+  const cur = audio.currentTime||0;
+  const dur = audio.duration || (timeline && timeline.meta && timeline.meta.duration_s) || 0;
+  if(!scrub.matches(':active')) scrub.value = cur;
+  scrub.max = dur || 0;
+  timeEl.textContent = fmtTime(cur) + ' / ' + fmtTime(dur);
+}
+
+async function loadDemo(){
+  try{
+    demoBtn.disabled = true;
+    setStatus('loading demo…');
+    // try a few locations (local server /docs/demo vs static docs layout)
+    const candidates = ['demo/timeline.json', '../docs/demo/timeline.json', './demo/timeline.json'];
+    let data = null;
+    for(const url of candidates){
+      try{ const r = await fetch(url, {cache:'no-store'}); if(r.ok){ data = await r.json(); break; } } catch(e){}
+    }
+    if(!data) throw new Error('timeline not found (tried demo/timeline.json)');
+    timeline = data;
+    buildEvents(timeline.frames||[]);
+    resetState();
+    if (timeline.frames && timeline.frames.length) applyFrame(timeline.frames[0]);
+    // audio
+    const audioCandidates = ['demo/test_track.wav', '../docs/demo/test_track.wav', './demo/test_track.wav'];
+    let audioSrc = audioCandidates[0];
+    // pick the one that exists by trying fetch head-ish via creating url; just use first that matches timeline location
+    // easiest: if timeline was found at demo/, use demo/
+    // We'll just set and let audio error handler report.
+    audio.src = 'demo/test_track.wav';
+    audio.load();
+    audio.addEventListener('error', () => {
+      // fallback
+      if(!audio.src.includes('../docs/demo/')){ audio.src = '../docs/demo/test_track.wav'; audio.load(); }
+    }, { once:true });
+    playBtn.disabled = false;
+    setStatus('demo ready');
+    setNote('Mini-planet demo: precomputed AI timeline drives anticipatory lowpoly 3D. Drag to orbit, scroll to zoom.');
+    await playAudio();
+  } catch(err){
+    console.error(err);
+    setStatus('demo load failed');
+    setNote('Could not load demo: ' + err.message + '. Run via "python3 engine/server.py --audio audio/test_track.wav" then open /3d, or serve the repo over HTTP.');
+    demoBtn.disabled = false;
+  }
+}
+
+async function playAudio(){
+  try { await audio.play(); playBtn.textContent='Pause'; setStatus('playing'); }
+  catch(e){ console.error(e); setStatus('play blocked'); }
+}
+function pauseAudio(){ audio.pause(); playBtn.textContent='Play'; setStatus('paused'); }
+
+playBtn.addEventListener('click', async ()=>{ if(audio.paused) await playAudio(); else pauseAudio(); });
+demoBtn.addEventListener('click', ()=> loadDemo());
+audio.addEventListener('loadedmetadata', updateHUD);
+audio.addEventListener('timeupdate', ()=>{ /* hud updated in loop */ });
+audio.addEventListener('ended', ()=>{ playBtn.textContent='Play'; setStatus('ended'); });
+audio.addEventListener('play', ()=>{ playBtn.textContent='Pause'; });
+audio.addEventListener('pause', ()=>{ if(!audio.ended) playBtn.textContent='Play'; });
+
+scrub.addEventListener('input', ()=>{
+  audio.currentTime = parseFloat(scrub.value||'0');
+  // reset lookahead state on seek
+  frameIdx = 0;
+  updateHUD();
+});
+
+fileInput.addEventListener('change', async (e)=>{
+  const file = e.target.files && e.target.files[0];
+  if(!file) return;
+  // no AI timeline for arbitrary file in this prototype; just play audio and keep demo timeline driving if present
+  const url = URL.createObjectURL(file);
+  audio.src = url;
+  audio.load();
+  timeline = null;
+  beatEvents = []; chordEvents = []; tensionCurve = [];
+  resetState();
+  playBtn.disabled = false;
+  setStatus('audio loaded (no timeline)');
+  setNote('Playing your file without an AI timeline (this 3D prototype currently uses precomputed timeline for anticipation). For full AI drive, use the demo or run the Python server / export a timeline.');
+  try{ await playAudio(); }catch(_){}
+});
+// ---------- animation ----------
+function deformPlanet(time, tension, flux){
+  const arr = posAttr.array;
+  const breathe = 1 + tension*0.06 + S.cur.rms*0.05;
+  const spike = 0.06 + tension*0.18 + flux*0.12;
+  for(let i=0;i<arr.length;i+=3){
+    const bx=basePos[i], by=basePos[i+1], bz=basePos[i+2];
+    // radial normal is just normalized base pos for a sphere
+    const len = Math.sqrt(bx*bx+by*by+bz*bz) || 1;
+    const nx=bx/len, ny=by/len, nz=bz/len;
+    // layered low-frequency displacement (cheap pseudo-noise from trig)
+    const n1 = Math.sin(bx*1.3 + time*0.7) * Math.cos(bz*1.1 - time*0.5);
+    const n2 = Math.sin(by*2.2 - time*1.1 + nx*1.5) * 0.5;
+    const n3 = Math.cos((bx+bz)*0.9 + time*0.3) * 0.3;
+    const d = (n1+n2+n3) * spike;
+    // "tension as architecture": squeeze vertically slightly when tense, expand when calm
+    const archY = 1.0 - tension*0.12;
+    arr[i]   = nx*(len*breathe + d);
+    arr[i+1] = ny*(len*breathe + d) * archY;
+    arr[i+2] = nz*(len*breathe + d);
+  }
+  posAttr.needsUpdate = true;
+  planetGeo.computeVertexNormals();
+}
+
+let lastT = performance.now();
+function tick(){
+  requestAnimationFrame(tick);
+  const nowMs = performance.now();
+  const dt = Math.min(0.05, (nowMs - lastT)/1000);
+  lastT = nowMs;
+  const tAudio = audio.currentTime || 0;
+  const playing = !audio.paused;
+
+  // sync timeline
+  if(timeline && playing){
+    const f = frameAtTime(tAudio);
+    if(f) applyFrame(f);
+    S.target.tension = sampleCurve(tensionCurve, tAudio);
+  } else if(timeline && !playing){
+    // still show current frame when paused/scrubbed
+    const f = frameAtTime(tAudio);
+    if(f) { applyFrame(f); S.target.tension = sampleCurve(tensionCurve, tAudio); }
+  } else {
+    // no timeline: gentle idle
+    S.target.tension = 0.15 + 0.05*Math.sin(nowMs*0.0004);
+  }
+
+  // smooth state
+  const k = 1 - Math.pow(0.0015, dt);
+  const k2 = 1 - Math.pow(0.01, dt);
+  S.cur.rms = lerp(S.cur.rms, S.target.rms, k);
+  S.cur.flux = lerp(S.cur.flux, S.target.flux, k);
+  S.cur.centroid = lerp(S.cur.centroid, S.target.centroid, k);
+  S.cur.flat = lerp(S.cur.flat, S.target.flat, k);
+  S.cur.valence = lerp(S.cur.valence, S.target.valence, k2);
+  S.cur.arousal = lerp(S.cur.arousal, S.target.arousal, k2);
+  S.cur.tension = lerp(S.cur.tension, S.target.tension, k2);
+  S.cur.beatPulse = lerp(S.cur.beatPulse, S.target.beatPulse, k);
+  S.cur.downPulse = lerp(S.cur.downPulse, S.target.downPulse, k);
+  for(let i=0;i<12;i++) S.chroma[i] = lerp(S.chroma[i], S.chromaT[i], 1-Math.pow(0.005, dt));
+  S.color.lerp(S.colorT, 1-Math.pow(0.02, dt));
+
+  // anticipation (lookahead) — this is the "AI knows the future" bit
+  const leadBeat = 0.28;    // seconds of wind-up before beat
+  const leadDown = 0.45;    // longer wind-up before downbeat
+  const antBeat = anticipation(tAudio, 'beat', leadBeat);
+  const antDown = anticipation(tAudio, 'downbeat', leadDown);
+
+  // planet
+  deformPlanet(nowMs*0.001, S.cur.tension, S.cur.flux);
+  planetMat.color.copy(S.color).multiplyScalar(0.55);
+  planetMat.emissive.copy(S.color).multiplyScalar(0.06 + S.cur.downPulse*0.25);
+  planetMat.roughness = clamp(0.95 - S.cur.centroid*0.35 - S.cur.valence*0.1, 0.25, 0.95);
+  wire.material.opacity = 0.04 + S.cur.tension*0.08;
+  atmo.material.opacity = 0.05 + S.cur.tension*0.08 + S.cur.downPulse*0.1;
+  atmo.material.color.copy(S.color);
+
+  // chroma pillars
+  const cmax = Math.max(0.02, ...S.chroma);
+  for(let i=0;i<pillars.length;i++){
+    const m = pillars[i];
+    const v = clamp(S.chroma[i]/cmax, 0, 1);
+    const targetH = 0.6 + v*2.4 + S.cur.rms*0.4;
+    m.scale.set(1, lerp(m.scale.y, targetH, 0.12), 1);
+    // lift outward a bit with energy
+    const base = m.userData.base;
+    const out = 1.0 + v*0.04;
+    m.position.copy(base).multiplyScalar(out);
+    // orient outward
+    m.lookAt(m.position.clone().multiplyScalar(2));
+    m.rotateX(Math.PI/2);
+    // color: mix chord color with pitch hue
+    const pc = hueToRgb((ROOT_HUE[PITCH[i]]||0), 0.7, 0.55);
+    m.material.color.setRGB(
+      lerp(S.color.r*0.5, pc[0], 0.55) + v*0.15,
+      lerp(S.color.g*0.5, pc[1], 0.55) + v*0.15,
+      lerp(S.color.b*0.5, pc[2], 0.55) + v*0.15
+    );
+    m.material.emissive.setRGB(pc[0]*v*0.4, pc[1]*v*0.4, pc[2]*v*0.4);
+    m.material.emissiveIntensity = 0.2 + v*0.8;
+  }
+
+  // beat satellites: anticipate by pulling inward before beat, then pop on beat
+  // antBeat ramps 0->1 as beat approaches; beatPulse is the impact
+  const gather = antBeat * 0.55;            // inward wind-up
+  const pop = S.cur.beatPulse * 0.7;         // outward impact
+  const downGather = antDown * 0.35;
+  const downPop = S.cur.downPulse * 0.9;
+  for(let i=0;i<beatSats.length;i++){
+    const m = beatSats[i];
+    const ph = m.userData.phase * Math.PI*2 + nowMs*0.00035 + (S.bpm||120)*0.0008;
+    const baseR = m.userData.baseR;
+    const r = baseR - gather - downGather + pop + downPop + Math.sin(nowMs*0.001 + i)*0.08*S.cur.tension;
+    const lat = 0.35 + Math.sin(ph*1.3 + i)*0.25;
+    m.position.set(
+      Math.cos(ph)*Math.cos(lat)*r,
+      Math.sin(lat)*r + 0.3,
+      Math.sin(ph)*Math.cos(lat)*r
+    );
+    const s = 0.8 + pop*0.8 + downPop*0.6 + antBeat*0.15;
+    m.scale.setScalar(s);
+    m.rotation.x += dt*(0.6 + S.cur.arousal*1.5);
+    m.rotation.y += dt*(0.4 + S.cur.flux*1.2);
+    // color shifts warmer on impact, cooler on anticipation
+    const impact = clamp(pop + downPop, 0, 1);
+    m.material.color.setRGB(
+      lerp(S.color.r, 1.0, impact*0.5),
+      lerp(S.color.g, 0.85, impact*0.2),
+      lerp(S.color.b, 0.6, impact*0.1)
+    );
+    m.material.emissiveIntensity = 0.2 + impact*1.2 + antBeat*0.3;
+  }
+
+  // downbeat shockwave
+  const shockLife = S.cur.downPulse;
+  shock.visible = shockLife > 0.01 || antDown > 0.05;
+  const shockScale = 1 + (1 - shockLife)*2.2 + antDown*0.3;
+  shock.scale.setScalar(shockScale);
+  shock.material.opacity = clamp(shockLife*0.7 + antDown*0.15, 0, 0.8);
+  shock.material.color.copy(S.color).lerp(new THREE.Color(0xffffff), 0.4);
+
+  // tension arc (architectural ring) - squeezes with tension
+  arc.scale.set(1 + S.cur.tension*0.12, 1 + S.cur.tension*0.12, 1 - S.cur.tension*0.25);
+  arc.material.opacity = 0.15 + S.cur.tension*0.35;
+  arc.material.color.copy(S.color);
+  arc.rotation.z += dt*(0.05 + S.cur.tension*0.2);
+
+  // camera subtle drift (responds to tension), but user still controls
+  const autoDrift = 0.00008;
+  controls.target.y = lerp(controls.target.y, 0.8 + S.cur.tension*0.8 - S.cur.downPulse*0.15, 0.02);
+  if(playing){
+    // gentle orbit drift when playing
+    const camAngle = Math.atan2(camera.position.x - controls.target.x, camera.position.z - controls.target.z);
+    const radius = Math.hypot(camera.position.x-controls.target.x, camera.position.z-controls.target.z);
+    const newAngle = camAngle + autoDrift * (1 + S.cur.tension*2) * (S.cur.arousal-0.3);
+    camera.position.x = controls.target.x + Math.sin(newAngle) * radius;
+    camera.position.z = controls.target.z + Math.cos(newAngle) * radius;
+    camera.position.y = lerp(camera.position.y, 5.0 + S.cur.tension*1.5 + S.cur.centroid*1.0, 0.01);
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+  updateHUD();
+}
+
+window.addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// boot
+setStatus('ready');
+updateHUD();
+tick();
+
+// auto-load demo if ?demo or if served locally
+const params = new URLSearchParams(location.search);
+if(params.has('demo') || params.has('autoplay')){
+  loadDemo();
+} else {
+  // try to auto-load silently (works when served from server/docs)
+  fetch('demo/timeline.json', {cache:'no-store'}).then(r=>{
+    if(r.ok) { loadDemo(); }
+    else { setStatus('ready (click Play demo)'); }
+  }).catch(()=> setStatus('ready (click Play demo)'));
+}
+</script>
+</body>
+</html>

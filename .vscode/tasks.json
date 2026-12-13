@@ -13,7 +13,21 @@
       "type": "shell",
       "command": "uv run --with numpy --with onnxruntime python engine/server.py --audio audio/test_track.wav --loop",
       "problemMatcher": [],
-      "detail": "Run the visualizer on the bundled test track. Open http://127.0.0.1:8765"
+      "detail": "Run the visualizer on the bundled test track. Open http://127.0.0.1:8765 (2D) or http://127.0.0.1:8765/3d (mini-planet 3D)"
+    },
+    {
+      "label": "AI-Viz: Run 3D demo (test track, loop)",
+      "type": "shell",
+      "command": "uv run --with numpy --with onnxruntime python engine/server.py --audio audio/test_track.wav --loop",
+      "problemMatcher": [],
+      "detail": "Run local server and open the lowpoly mini-planet 3D visualizer at http://127.0.0.1:8765/3d"
+    },
+    {
+      "label": "AI-Viz: Serve static docs (demo only)",
+      "type": "shell",
+      "command": "python3 -m http.server 8765 --bind 127.0.0.1 --directory docs",
+      "problemMatcher": [],
+      "detail": "Serve the static GitHub-Pages demo (no Python AI). Open http://127.0.0.1:8765/3d.html"
     },
     {
       "label": "AI-Viz: Run (audio file)",
