@@ -181,6 +181,8 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(self.path.split("?")[0])
         if path in ("/", "/index.html"):
             return self._serve_file(os.path.join(VIS_DIR, "index.html"), "text/html; charset=utf-8")
+        if path in ("/2d", "/2d.html"):
+            return self._serve_file(os.path.join(VIS_DIR, "2d.html"), "text/html; charset=utf-8")
         if path in ("/3d", "/3d.html"):
             return self._serve_file(os.path.join(VIS_DIR, "3d.html"), "text/html; charset=utf-8")
         if path == "/stream":
